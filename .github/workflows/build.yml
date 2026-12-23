@@ -107,12 +107,6 @@ jobs:
           export KEY_PASSWORD="${{ secrets.KEY_PASSWORD }}"
           ./gradlew :app:assembleRelease --no-daemon
 
-      - name: Rename Release APK
-        run: |
-          set -euo pipefail
-          test -f build/app/outputs/apk/release/output-metadata.json
-          mv build/app/outputs/apk/release/*.apk GhostLock-release.apk
-
       # Fail closed: app/build.gradle.kts falls back to the *debug* signing
       # config when no keystore is present, and the debug variant is what we
       # must never ship. Assert the artifact is the release variant and that its
@@ -144,9 +138,12 @@ jobs:
           done
           test -n "$APKSIGNER" || { echo "apksigner not found in the Android SDK build-tools" >&2; exit 1; }
           echo "using $APKSIGNER"
-          "$APKSIGNER" verify --verbose --print-certs GhostLock-release.apk
+          APK=$(ls -1 build/app/outputs/apk/release/*.apk | head -n 1)
+          test -n "$APK" || { echo "no release APK found" >&2; exit 1; }
+          echo "APK: $APK"
+          "$APKSIGNER" verify --verbose --print-certs "$APK"
 
-          APK_CERT=$("$APKSIGNER" verify --print-certs GhostLock-release.apk \
+          APK_CERT=$("$APKSIGNER" verify --print-certs "$APK" \
             | sed -nE 's/^Signer #1 certificate SHA-256 digest: (.*)$/\1/p' \
             | tr -d ':' | tr 'A-F' 'a-f')
           KS_CERT=$(keytool -list -v -keystore keystore.jks \
@@ -190,13 +187,18 @@ jobs:
 
       - name: Prepare release files and notes
         run: |
+          APK=$(ls -1 build/app/outputs/apk/release/*.apk | head -n 1)
+          test -n "$APK" || { echo "no release APK found" >&2; exit 1; }
+          APK_NAME=$(basename "$APK")
+          echo "release APK: $APK_NAME"
+
           mkdir -p release-files
-          cp GhostLock-release.apk GhostLock-kernel-profiles.zip ghostlock-extract-android-arm64 release-files/
+          cp "$APK" GhostLock-kernel-profiles.zip ghostlock-extract-android-arm64 release-files/
           cp build/native/ghostlock release-files/ghostlock
           chmod +x release-files/ghostlock release-files/ghostlock-extract-android-arm64
 
           cd release-files
-          for f in GhostLock-release.apk ghostlock ghostlock-extract-android-arm64 GhostLock-kernel-profiles.zip; do
+          for f in *.apk ghostlock ghostlock-extract-android-arm64 GhostLock-kernel-profiles.zip; do
             sha256sum "$f"
           done > sha256sum.txt
           cd ..
@@ -210,6 +212,7 @@ jobs:
           export SHORT_HASH
           export COMMIT_COUNT
           export COMMIT_MSG
+          export APK_NAME
 
           python3 - <<'PY'
           import os
@@ -220,6 +223,7 @@ jobs:
           commit_msg = os.environ.get("COMMIT_MSG", "No commit message").strip()
           repo = os.environ.get("GITHUB_REPOSITORY", "YuKongA/ghostlock-app")
           sha = os.environ.get("GITHUB_SHA", "")
+          apk_name = os.environ.get("APK_NAME", "app-arm64-v8a-release.apk")
 
           with open("release-files/sha256sum.txt", "r", encoding="utf-8") as f:
               checksums = f.read().strip()
@@ -236,7 +240,7 @@ jobs:
               "```",
               "",
               "#### Files",
-              "- `GhostLock-release.apk`: GhostLock Android Application (signed, arm64-v8a)",
+              f"- `{apk_name}`: GhostLock Android Application (signed, arm64-v8a)",
               "- `ghostlock`: Standalone GhostLock native binary (Android arm64-v8a)",
               "- `GhostLock-kernel-profiles.zip`: Bundled kernel profiles (HOCON)",
               "- `ghostlock-extract-android-arm64`: Kernel offset extractor CLI (Android arm64-v8a)",
@@ -276,7 +280,7 @@ jobs:
           make_latest: false
           overwrite_files: true
           files: |
-            release-files/GhostLock-release.apk
+            release-files/*.apk
             release-files/ghostlock
             release-files/ghostlock-extract-android-arm64
             release-files/GhostLock-kernel-profiles.zip
