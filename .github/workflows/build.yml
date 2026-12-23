@@ -143,9 +143,12 @@ jobs:
           echo "APK: $APK"
           "$APKSIGNER" verify --verbose --print-certs "$APK"
 
+          # apksigner prints one "Signer: certificate SHA-256 digest:" line per
+          # scheme (v2/v3), and a separate "... public key SHA-256 digest" line
+          # that must not match.
           APK_CERT=$("$APKSIGNER" verify --print-certs "$APK" \
-            | sed -nE 's/^Signer #1 certificate SHA-256 digest: (.*)$/\1/p' \
-            | tr -d ':' | tr 'A-F' 'a-f')
+            | sed -nE 's/^.*Signer: certificate SHA-256 digest: ([0-9a-fA-F:]+)$/\1/p' \
+            | head -n 1 | tr -d ':' | tr 'A-F' 'a-f')
           KS_CERT=$(keytool -list -v -keystore keystore.jks \
             -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" \
             | sed -nE 's/^[[:space:]]*SHA256: (.*)$/\1/p' \
