@@ -20,8 +20,10 @@ env:
 
 jobs:
   build-apk:
-    name: Build APK
+    name: Build & Release APK (arm64)
     runs-on: ubuntu-latest
+    permissions:
+      contents: write
     steps:
       - name: Checkout
         uses: actions/checkout@v7
@@ -73,9 +75,19 @@ jobs:
       - name: Link ONDK Rust toolchain
         run: rustup toolchain link ondk "${{ runner.temp }}/ondk/toolchains/rust"
 
+      # Signing is mandatory: refuse to build a release APK that would fall back
+      # to the debug key (app/build.gradle.kts picks "release" only when the
+      # keystore exists).
       - name: Decode Android signing key
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
-        run: echo ${{ secrets.SIGNING_KEY }} | base64 -d > keystore.jks
+        env:
+          SIGNING_KEY: ${{ secrets.SIGNING_KEY }}
+        run: |
+          if [ -z "$SIGNING_KEY" ]; then
+            echo "SIGNING_KEY secret is missing; refusing to build an unsigned/debug-signed release APK" >&2
+            exit 1
+          fi
+          echo "$SIGNING_KEY" | base64 -d > keystore.jks
+          test -s keystore.jks
 
       - name: Build Ghostlock binary
         run: |
@@ -95,17 +107,71 @@ jobs:
           export KEY_PASSWORD="${{ secrets.KEY_PASSWORD }}"
           ./gradlew :app:assembleRelease --no-daemon
 
+      - name: Rename Release APK
+        run: |
+          set -euo pipefail
+          test -f build/app/outputs/apk/release/output-metadata.json
+          mv build/app/outputs/apk/release/*.apk GhostLock-release.apk
+
+      # Fail closed: app/build.gradle.kts falls back to the *debug* signing
+      # config when no keystore is present, and the debug variant is what we
+      # must never ship. Assert the artifact is the release variant and that its
+      # signer is exactly the release keystore certificate.
+      - name: Verify release variant and release-key signature
+        env:
+          KEYSTORE_PASS: ${{ secrets.KEY_STORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+
+          META=build/app/outputs/apk/release/output-metadata.json
+          test -f "$META" || { echo "missing $META: assembleRelease did not produce a release APK" >&2; exit 1; }
+          grep -q '"variantName"[[:space:]]*:[[:space:]]*"release"' "$META" \
+            || { echo "APK is not the release variant:" >&2; cat "$META" >&2; exit 1; }
+          if ls build/app/outputs/apk/debug/*.apk >/dev/null 2>&1; then
+            echo "a debug APK was produced in this run; refusing to release" >&2
+            exit 1
+          fi
+
+          APKSIGNER=$(find "${{ runner.temp }}/ondk" -name apksigner -type f 2>/dev/null | head -n 1)
+          test -n "$APKSIGNER" || { echo "apksigner not found in ONDK" >&2; exit 1; }
+          "$APKSIGNER" verify --verbose --print-certs GhostLock-release.apk
+
+          APK_CERT=$("$APKSIGNER" verify --print-certs GhostLock-release.apk \
+            | sed -nE 's/^Signer #1 certificate SHA-256 digest: (.*)$/\1/p' \
+            | tr -d ':' | tr 'A-F' 'a-f')
+          KS_CERT=$(keytool -list -v -keystore keystore.jks \
+            -storepass "$KEYSTORE_PASS" -alias "$KEY_ALIAS" \
+            | sed -nE 's/^[[:space:]]*SHA256: (.*)$/\1/p' \
+            | tr -d ':' | tr 'A-F' 'a-f')
+
+          test -n "$APK_CERT" || { echo "could not read APK signer certificate" >&2; exit 1; }
+          test -n "$KS_CERT" || { echo "could not read keystore certificate" >&2; exit 1; }
+          if [ "$APK_CERT" != "$KS_CERT" ]; then
+            echo "APK is NOT signed by the release keystore (debug-key fallback?)" >&2
+            echo "  apk:      $APK_CERT" >&2
+            echo "  keystore: $KS_CERT" >&2
+            exit 1
+          fi
+          echo "OK: release variant signed by release key $APK_CERT"
+
+      - name: Verify arm64-only ABI
+        run: |
+          set -euo pipefail
+          ABIS=$(unzip -Z1 GhostLock-release.apk 'lib/*' | cut -d/ -f2 | sort -u)
+          echo "APK ABIs: ${ABIS}"
+          if [ "$ABIS" != "arm64-v8a" ]; then
+            echo "APK must ship only arm64-v8a, found: ${ABIS}" >&2
+            exit 1
+          fi
+
       - name: Strip Ghostlock binary
         run: |
           "${{ runner.temp }}/ondk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all build/native/ghostlock || true
 
-      - name: Rename Release APK
-        run: mv build/app/outputs/apk/release/*.apk GhostLock-release.apk
-
       - name: Prepare extractor binaries
         run: |
-          cp build/extract/release/ghostlock-extract tools/extract_rs/ghostlock-extract-linux-x86_64
-
           export CC_aarch64_linux_android="${{ runner.temp }}/ondk/toolchains/llvm/prebuilt/linux-x86_64/bin/aarch64-linux-android35-clang"
           export AR_aarch64_linux_android="${{ runner.temp }}/ondk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-ar"
           export CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER="$CC_aarch64_linux_android"
@@ -113,7 +179,7 @@ jobs:
           export RUSTFLAGS="-C force-unwind-tables=no -C link-arg=-Wl,--icf=all"
           cargo +ondk build --release --target aarch64-linux-android --features http --manifest-path tools/extract_rs/Cargo.toml --target-dir build/extract \
             -Z build-std=std,panic_abort -Z build-std-features=optimize_for_size
-          cp build/extract/aarch64-linux-android/release/ghostlock-extract tools/extract_rs/ghostlock-extract-android-arm64
+          cp build/extract/aarch64-linux-android/release/ghostlock-extract ghostlock-extract-android-arm64
 
       - name: Export kernel profiles (GLK1)
         run: ./gradlew exportKernelProfiles --no-daemon
@@ -124,143 +190,16 @@ jobs:
           zip -r "$GITHUB_WORKSPACE/GhostLock-kernel-profiles.zip" .
           unzip -l "$GITHUB_WORKSPACE/GhostLock-kernel-profiles.zip" | tail -5
 
-      - name: Upload Release APK
-        uses: actions/upload-artifact@v7
-        with:
-          name: GhostLock-release
-          path: GhostLock-release.apk
-          archive: false
-
-      - name: Upload kernel profiles
-        uses: actions/upload-artifact@v7
-        with:
-          name: GhostLock-kernel-profiles
-          path: GhostLock-kernel-profiles.zip
-          archive: false
-
-      - name: Upload Ghostlock binary
-        uses: actions/upload-artifact@v7
-        with:
-          name: ghostlock
-          path: build/native/ghostlock
-          archive: false
-
-      - name: Upload Extractor Linux
-        uses: actions/upload-artifact@v7
-        with:
-          name: ghostlock-extract-linux-x86_64
-          path: tools/extract_rs/ghostlock-extract-linux-x86_64
-          archive: false
-
-      - name: Upload Extractor Android
-        uses: actions/upload-artifact@v7
-        with:
-          name: ghostlock-extract-android-arm64
-          path: tools/extract_rs/ghostlock-extract-android-arm64
-          archive: false
-
-  build-extractor-macos:
-    name: Build Extractor (macOS)
-    runs-on: macos-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
-
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/extract
-          key: cargo-${{ runner.os }}-${{ hashFiles('tools/extract_rs/Cargo.lock') }}
-
-      - name: Build macOS universal binary
-        working-directory: tools/extract_rs
-        run: |
-          cargo build --release --features http --target aarch64-apple-darwin
-          cargo build --release --features http --target x86_64-apple-darwin
-          mkdir -p bin
-          lipo -create -output bin/ghostlock-extract-macos-universal \
-            ../../build/extract/aarch64-apple-darwin/release/ghostlock-extract \
-            ../../build/extract/x86_64-apple-darwin/release/ghostlock-extract
-
-      - name: Upload Extractor macOS
-        uses: actions/upload-artifact@v7
-        with:
-          name: ghostlock-extract-macos-universal
-          path: tools/extract_rs/bin/ghostlock-extract-macos-universal
-          archive: false
-
-  build-extractor-windows:
-    name: Build Extractor (Windows)
-    runs-on: windows-latest
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-
-      - name: Set up Rust
-        uses: dtolnay/rust-toolchain@stable
-
-      - name: Cache Cargo
-        uses: actions/cache@v6
-        with:
-          path: |
-            ~/.cargo/registry
-            ~/.cargo/git
-            build/extract
-          key: cargo-${{ runner.os }}-${{ hashFiles('tools/extract_rs/Cargo.lock') }}
-
-      - name: Build Windows binary
-        shell: bash
-        working-directory: tools/extract_rs
-        run: |
-          cargo build --release --features http
-          mkdir -p bin
-          cp ../../build/extract/release/ghostlock-extract.exe bin/ghostlock-extract-windows-x86_64.exe
-
-      - name: Upload Extractor Windows
-        uses: actions/upload-artifact@v7
-        with:
-          name: ghostlock-extract-windows-x86_64
-          path: tools/extract_rs/bin/ghostlock-extract-windows-x86_64.exe
-          archive: false
-
-  prerelease:
-    name: Pre-release
-    needs: [build-apk, build-extractor-macos, build-extractor-windows]
-    runs-on: ubuntu-latest
-    if: ${{ success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.ref_type != 'tag' }}
-    permissions:
-      contents: write
-    steps:
-      - name: Checkout
-        uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - name: Download artifacts
-        uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          skip-decompress: true
-
       - name: Prepare release files and notes
         run: |
           mkdir -p release-files
-          find artifacts -type f -exec cp {} release-files/ \;
-          chmod +x release-files/ghostlock release-files/ghostlock-extract-* || true
+          cp GhostLock-release.apk GhostLock-kernel-profiles.zip ghostlock-extract-android-arm64 release-files/
+          cp build/native/ghostlock release-files/ghostlock
+          chmod +x release-files/ghostlock release-files/ghostlock-extract-android-arm64
 
           cd release-files
-          for f in GhostLock-release.apk ghostlock ghostlock-extract-* GhostLock-kernel-profiles.zip; do
-            if [ -f "$f" ]; then
-              sha256sum "$f"
-            fi
+          for f in GhostLock-release.apk ghostlock ghostlock-extract-android-arm64 GhostLock-kernel-profiles.zip; do
+            sha256sum "$f"
           done > sha256sum.txt
           cd ..
 
@@ -288,7 +227,7 @@ jobs:
               checksums = f.read().strip()
 
           lines = [
-              "### GhostLock Pre-release",
+              "### GhostLock Pre-release (Android arm64-v8a)",
               "",
               f"- **Version**: `v{version}` (`{commit_count}`)",
               f"- **Commit**: [`{short_hash}`](https://github.com/{repo}/commit/{sha})",
@@ -299,13 +238,10 @@ jobs:
               "```",
               "",
               "#### Files",
-              "- `GhostLock-release.apk`: GhostLock Android Application",
+              "- `GhostLock-release.apk`: GhostLock Android Application (signed, arm64-v8a)",
               "- `ghostlock`: Standalone GhostLock native binary (Android arm64-v8a)",
               "- `GhostLock-kernel-profiles.zip`: Bundled kernel profiles (HOCON)",
               "- `ghostlock-extract-android-arm64`: Kernel offset extractor CLI (Android arm64-v8a)",
-              "- `ghostlock-extract-linux-x86_64`: Kernel offset extractor CLI (Linux x86_64)",
-              "- `ghostlock-extract-macos-universal`: Kernel offset extractor CLI (macOS Universal arm64 + x86_64)",
-              "- `ghostlock-extract-windows-x86_64.exe`: Kernel offset extractor CLI (Windows x86_64)",
               "",
               "#### SHA256 Checksums",
               "```",
@@ -318,17 +254,18 @@ jobs:
               f.write(notes)
           PY
 
-      - name: Update Git Tag
+      # Mutable "pre-release": the tag is force-moved to this commit and the
+      # release assets are overwritten in place, so the URL never changes.
+      - name: Move rolling pre-release tag
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
           git tag -f pre-release
           git push -f origin pre-release
-          gh release edit pre-release --target ${{ github.sha }} 2>/dev/null || true
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
-      - name: Upload Pre-release
+      - name: Publish mutable pre-release
+        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: pre-release
@@ -336,27 +273,13 @@ jobs:
           name: GhostLock Pre-release
           body_path: release-notes.md
           prerelease: true
-          files: release-files/*
+          make_latest: false
+          overwrite_files: true
+          files: |
+            release-files/GhostLock-release.apk
+            release-files/ghostlock
+            release-files/ghostlock-extract-android-arm64
+            release-files/GhostLock-kernel-profiles.zip
+            release-files/sha256sum.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-
-  post_telegram:
-    needs: [build-apk, build-extractor-macos, build-extractor-windows]
-    runs-on: ubuntu-latest
-    if: ${{ success() && github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && github.ref_type != 'tag' }}
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          fetch-depth: 0
-
-      - uses: actions/download-artifact@v8
-        with:
-          path: artifacts
-          skip-decompress: true
-
-      - name: Post to Telegram
-        env:
-          CHANNEL_ID: ${{ secrets.CHANNEL_ID }}
-          BOT_TOKEN: ${{ secrets.BOT_TOKEN }}
-          BOT_API_LINK: ${{ secrets.BOT_API_LINK }}
-        run: bash .github/scripts/post_telegram.sh
