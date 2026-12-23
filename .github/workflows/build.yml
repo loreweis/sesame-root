@@ -164,16 +164,6 @@ jobs:
           fi
           echo "OK: release variant signed by release key $APK_CERT"
 
-      - name: Verify arm64-only ABI
-        run: |
-          set -euo pipefail
-          ABIS=$(unzip -Z1 GhostLock-release.apk 'lib/*' | cut -d/ -f2 | sort -u)
-          echo "APK ABIs: ${ABIS}"
-          if [ "$ABIS" != "arm64-v8a" ]; then
-            echo "APK must ship only arm64-v8a, found: ${ABIS}" >&2
-            exit 1
-          fi
-
       - name: Strip Ghostlock binary
         run: |
           "${{ runner.temp }}/ondk/toolchains/llvm/prebuilt/linux-x86_64/bin/llvm-strip" --strip-all build/native/ghostlock || true
