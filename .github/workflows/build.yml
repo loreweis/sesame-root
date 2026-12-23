@@ -52,9 +52,7 @@ jobs:
 
       - name: Test extractor
         working-directory: tools/extract_rs
-        run: |
-          cargo test --release --features http
-          cargo build --release --features http
+        run: cargo test --release --features http
 
       - name: Set up Gradle
         uses: gradle/actions/setup-gradle@v6
@@ -119,6 +117,8 @@ jobs:
       # config when no keystore is present, and the debug variant is what we
       # must never ship. Assert the artifact is the release variant and that its
       # signer is exactly the release keystore certificate.
+      # apksigner ships with the Android SDK build-tools, not with ONDK, so it
+      # is resolved from ANDROID_HOME (preinstalled on ubuntu-latest).
       - name: Verify release variant and release-key signature
         env:
           KEYSTORE_PASS: ${{ secrets.KEY_STORE_PASSWORD }}
@@ -136,8 +136,14 @@ jobs:
             exit 1
           fi
 
-          APKSIGNER=$(find "${{ runner.temp }}/ondk" -name apksigner -type f 2>/dev/null | head -n 1)
-          test -n "$APKSIGNER" || { echo "apksigner not found in ONDK" >&2; exit 1; }
+          APKSIGNER=""
+          for sdk in "${ANDROID_HOME:-}" "${ANDROID_SDK_ROOT:-}" "$HOME/Android/Sdk"; do
+            [ -n "$sdk" ] && [ -d "$sdk/build-tools" ] || continue
+            candidate=$(ls -1 "$sdk"/build-tools/*/apksigner 2>/dev/null | sort -V | tail -n 1 || true)
+            if [ -n "$candidate" ]; then APKSIGNER="$candidate"; break; fi
+          done
+          test -n "$APKSIGNER" || { echo "apksigner not found in the Android SDK build-tools" >&2; exit 1; }
+          echo "using $APKSIGNER"
           "$APKSIGNER" verify --verbose --print-certs GhostLock-release.apk
 
           APK_CERT=$("$APKSIGNER" verify --print-certs GhostLock-release.apk \
