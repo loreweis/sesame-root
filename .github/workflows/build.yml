@@ -6,9 +6,11 @@ on:
       - "**.md"
     branches:
       - main
+      - document
   pull_request:
     branches:
       - main
+      - document
   workflow_dispatch:
 
 concurrency:
@@ -256,8 +258,10 @@ jobs:
 
       # Mutable "pre-release": the tag is force-moved to this commit and the
       # release assets are overwritten in place, so the URL never changes.
+      # Only the repository default branch publishes, so two branches cannot
+      # fight over the same rolling tag.
       - name: Move rolling pre-release tag
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         run: |
           git config user.name "github-actions[bot]"
           git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
@@ -265,7 +269,7 @@ jobs:
           git push -f origin pre-release
 
       - name: Publish mutable pre-release
-        if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+        if: ${{ github.event_name == 'push' && github.ref == format('refs/heads/{0}', github.event.repository.default_branch) }}
         uses: softprops/action-gh-release@v2
         with:
           tag_name: pre-release
