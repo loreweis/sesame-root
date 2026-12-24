@@ -2,9 +2,10 @@
  *
  * Locks the contract both write vehicles rely on: the lenient tri-state, the
  * /proc/modules scan, the Auto recommendation (module present AND major >= 6),
- * the two target addresses, and the all-or-nothing write order — flags first,
- * tag B second, stop at the first failure. There is no read-back, so the
- * failure statuses are the only signal a caller gets. */
+ * the single flags-word target, and the single flags-word write — tag B is
+ * deliberately never written (its aligned window is thread_info.cpu/scs_sp).
+ * There is no read-back, so the failure status is the only signal a caller
+ * gets. */
 
 #include "../vrko/vrko_tag.h"
 
@@ -145,34 +146,25 @@ int32_t main(void) {
     vrko_targets t{};
     vrko_plan(0xffff888000001000ULL, &t);
     assert(t.flags_word == 0xffff888000001000ULL);
-    assert(t.tag_b_word == 0xffff888000001028ULL); /* (task + 0x2c) & ~7 */
 
-    /* The tag-B window is always the aligned word that contains +0x2c. */
+    /* The flags word target is task+0 regardless of tag A's +0x4/+0x6 byte. */
     vrko_plan(0xffff888000001004ULL, &t);
     assert(t.flags_word == 0xffff888000001004ULL);
-    assert(t.tag_b_word == 0xffff888000001030ULL);
 
-    /* --- the clear: order, addresses, stop-on-failure --------------------- */
+    /* --- the clear: one flags-word write, fail closed ---------------------- */
     vrko_plan(0x1000, &t);
-    // t.flags_word = 0x1000, t.tag_b_word = 0x1028
+    // t.flags_word = 0x1000
 
     WriteLog log{};
     assert(vrko_clear(&t, record_write, &log) == VRKO_CLEAR_OK);
-    assert(log.calls == 2);
+    assert(log.calls == 1); /* tag B is deliberately never written */
     assert(log.addr[0] == 0x1000ULL);
-    assert(log.addr[1] == 0x1028ULL);
     assert(log.what[0] == "VR: flags+tagA");
-    assert(log.what[1] == "VR: tagB");
 
     WriteLog flags_fail{};
     flags_fail.fail_call = 1;
     assert(vrko_clear(&t, record_write, &flags_fail) == VRKO_CLEAR_FLAGS_FAILED);
-    assert(flags_fail.calls == 1); /* tag B is never attempted */
-
-    WriteLog tagb_fail{};
-    tagb_fail.fail_call = 2;
-    assert(vrko_clear(&t, record_write, &tagb_fail) == VRKO_CLEAR_TAGB_FAILED);
-    assert(tagb_fail.calls == 2);
+    assert(flags_fail.calls == 1);
 
     /* Guards. */
     assert(vrko_clear(nullptr, record_write, &log) == VRKO_CLEAR_FLAGS_FAILED);

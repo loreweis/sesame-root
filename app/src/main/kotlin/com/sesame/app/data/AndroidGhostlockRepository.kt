@@ -38,6 +38,7 @@ import com.sesame.app.data.profile.PerDevicePhys
 import com.sesame.app.data.profile.Timer98260
 import com.sesame.app.domain.model.ParseResult
 import com.sesame.app.domain.model.PreflightFailure
+import com.sesame.app.domain.model.slideLeakPreflightFailure
 import com.sesame.app.domain.model.PreflightResult
 import com.sesame.app.domain.model.ProfileConfig
 import com.sesame.app.domain.model.ProfileImportResult
@@ -953,6 +954,34 @@ class AndroidGhostlockRepository(context: Context) : GhostlockRepository {
      */
     override suspend fun preflight(useShizuku: Boolean): PreflightResult =
         withContext(Dispatchers.IO) {
+            /* A profile carrying the KDP runtime-slide leak needs the shell
+             * domain's tracefs before W1 (docs/analysis/phys-slide-oracle-plan.md):
+             * direct mode can never satisfy it, and Shizuku must be READY with
+             * a passing tracefs probe. */
+            val leakConfig = runCatching { profileController.load(deviceRelease()) }.getOrNull()
+            if (leakConfig?.slideLeak == true) {
+                val shizukuStatus = if (useShizuku) shizukuRunner.status() else ShizukuStatus.NOT_REQUIRED
+                val probe = if (useShizuku && shizukuStatus == ShizukuStatus.READY) {
+                    shizukuRunner.probeTracefs()
+                } else {
+                    null
+                }
+                slideLeakPreflightFailure(
+                    needsSlideLeak = true,
+                    useShizuku = useShizuku,
+                    shizukuStatus = shizukuStatus,
+                    tracefsProbe = probe,
+                )?.let { failure ->
+                    val reason = when (failure) {
+                        PreflightFailure.TRACEFS_DENIED ->
+                            probe ?: "tracefs probe failed"
+                        else ->
+                            "profile needs the runtime-slide leak " +
+                                "(ghostlock.umh.slide_leak); enable Shizuku"
+                    }
+                    return@withContext PreflightResult.Blocked(failure, listOf(reason))
+                }
+            }
             /* The anchor state file lives under GHOSTLOCK_HOME: for the Shizuku
              * path that home is /data/local/tmp/ghostlock-app and the process is
              * the shell's, so the judgement is not ours to make here. It is

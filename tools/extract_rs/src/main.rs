@@ -31,6 +31,7 @@ use ghostlock_extract::kallsyms_finder;
 use ghostlock_extract::layout;
 use ghostlock_extract::options;
 use ghostlock_extract::payload;
+use ghostlock_extract::phys;
 use ghostlock_extract::pipeline;
 use ghostlock_extract::probe;
 use ghostlock_extract::proxy_exec::{self, CmdlineSource};
@@ -46,7 +47,8 @@ use ghostlock_extract::timer::facts::RuntimeFacts;
 use ghostlock_extract::umh;
 use ghostlock_extract::validate;
 use ghostlock_extract::vendor_boot::{
-    PhysOffsetSource, recover_cmdline_from_vendor_boot, recover_kernel_phys_from_vendor_boot,
+    PhysOffsetSource, VendorBootFacts, recover_cmdline_from_vendor_boot,
+    recover_vendor_boot_facts, vendor_boot_phys_from_facts,
 };
 
 #[derive(Parser, Debug)]
@@ -89,11 +91,11 @@ struct Cli {
     /// vendor_boot/dtbo DTB supplies it. Explicit operator source.
     #[arg(long, value_parser = parse_int)]
     phys_offset: Option<u64>,
-    /// SoC family of the target device: qcom, mtk, google, xring or unknown.
-    /// Only qcom may leave the physical pair incomplete; the others fail
-    /// closed. Default: inferred from the supplied sidecars (qcom for
+    /// SoC family of the target device: qcom, mtk, google, xring, exynos or
+    /// unknown. Only qcom may leave the physical pair incomplete; the others
+    /// fail closed. Default: inferred from the supplied sidecars (qcom for
     /// xbl_config/uefi, mtk for MediaTek images), else unknown.
-    #[arg(long, value_parser = ["qcom", "mtk", "google", "xring", "unknown"])]
+    #[arg(long, value_parser = ["qcom", "mtk", "google", "xring", "exynos", "unknown"])]
     soc_family: Option<String>,
     /// the phone codename the physical pair belongs to; --format conf records
     /// it as `devices.<codename>.phys`. With --options-out the superset records
@@ -575,6 +577,7 @@ struct KernelFacts {
     kernel_phys_load: Option<u64>,
     kernel_phys_offset: Option<u64>,
     phys_source: &'static str,
+    phys_reason: Option<String>,
     primitive_ok: Option<u64>,
     primitive_refusal: Option<String>,
     primitive_error: Option<String>,
@@ -618,7 +621,7 @@ fn resolve_soc_family(
                 && !session.soc_family_skipped
             {
                 let question = interactive::Question::SocFamily {
-                    options: vec!["qcom", "mtk", "google", "xring", "unknown"],
+                    options: vec!["qcom", "mtk", "google", "xring", "exynos", "unknown"],
                 };
                 match session.ask(&question)? {
                     interactive::Answer::Skip => {
@@ -777,13 +780,74 @@ fn collect_kernel_facts(
             boot.kernel.len()
         );
     }
+    let image_facts = boot.image_facts();
+    /* The shared template's scope is the series that produced it. The image's
+     * own embedded IKCONFIG is authoritative; the KDP fact is read before the
+     * timer pass because a KDP image has no usable timer endgame. It is also
+     * a platform hint for the physical pair (CONFIG_PLATFORM_EXYNOS /
+     * CONFIG_SOC_S5E*), so it is read before the sidecar facts are consumed. */
+    let kernel_config = match ikconfig::KernelConfig::from_image(&boot.kernel) {
+        Ok(config) => Some(config),
+        Err(err) => {
+            eprintln!("info: embedded IKCONFIG unavailable: {err}");
+            None
+        }
+    };
+
+    /* Platform-agnostic facts from the supplied images. Parsing never applies
+     * a platform policy; the consumer below decides what they mean. */
+    let xbl_fact: Option<std::result::Result<u64, String>> = sources
+        .xbl_config
+        .as_deref()
+        .map(|path| recover_kernel_phys_load(path).map_err(|err| err.to_string()));
+    let uefi_fact: Option<std::result::Result<u64, String>> = sources
+        .uefi
+        .as_deref()
+        .map(|path| recover_kernel_phys_load_from_uefi(path).map_err(|err| err.to_string()));
+    let vendor_boot_facts: Option<VendorBootFacts> = match sources.vendor_boot.as_deref() {
+        Some(vb) => match recover_vendor_boot_facts(vb) {
+            Ok(facts) => Some(facts),
+            Err(err) => {
+                eprintln!("info: vendor_boot parse failed: {err}; trying other sources");
+                None
+            }
+        },
+        None => None,
+    };
+    let dtbo_facts: Option<std::result::Result<dtbo::DtbFacts, String>> = sources
+        .dtbo
+        .as_deref()
+        .map(|path| dtbo::facts_from_path(path).map_err(|err| err.to_string()));
+    let dtbo_facts_ok = dtbo_facts.as_ref().and_then(|result| result.as_ref().ok());
+
+    let mut effective_family = effective_soc_family(
+        cli,
+        &boot,
+        "unset",
+        sources.xbl_config.is_some(),
+        sources.uefi.is_some(),
+    );
+    if effective_family == "unknown"
+        && phys::facts_hint_exynos(
+            vendor_boot_facts.as_ref(),
+            dtbo_facts_ok,
+            kernel_config.as_ref(),
+        )
+    {
+        effective_family = "exynos";
+        eprintln!("info: platform hint: exynos (image facts)");
+    }
+
     let mut phys_source = "unset";
     let mut kernel_phys_load: Option<u64> = None;
-    if let Some(xbl) = &sources.xbl_config {
-        match recover_kernel_phys_load(xbl) {
+    let mut kernel_phys_offset: Option<u64> = None;
+    let mut phys_reason: Option<String> = None;
+
+    if let Some(result) = xbl_fact.as_ref() {
+        match result {
             Ok(phys) => {
                 phys_source = "xbl_config FDT";
-                kernel_phys_load = Some(phys);
+                kernel_phys_load = Some(*phys);
             }
             Err(err) => {
                 eprintln!("info: xbl_config FDT parse failed: {err}; trying the uefi memory map")
@@ -791,12 +855,12 @@ fn collect_kernel_facts(
         }
     }
     if kernel_phys_load.is_none() {
-        if let Some(uefi) = &sources.uefi {
-            match recover_kernel_phys_load_from_uefi(uefi) {
+        if let Some(result) = uefi_fact.as_ref() {
+            match result {
                 Ok(phys) => {
                     phys_source = "uefi memory map";
                     eprintln!("info: kernel_phys_load=0x{phys:x} (uefi memory map)");
-                    kernel_phys_load = Some(phys);
+                    kernel_phys_load = Some(*phys);
                 }
                 Err(err) => eprintln!(
                     "warning: uefi memory-map parse failed: {err}; proceeding with boot-only analysis"
@@ -809,82 +873,167 @@ fn collect_kernel_facts(
         kernel_phys_load = cli.phys;
     }
 
-    // vendor_boot.img (MediaTek): kernel_addr supplies kernel_phys_load, and
-    // the DTB in its dtb section supplies kernel_phys_offset from /memory.
-    // When the image carries no usable DTB, the header's text-align pattern
-    // is the fallback; dtbo.img names the same node when the bootloader takes
-    // the DTB from elsewhere (dtb_size == 0).
-    let mut vendor_boot_phys_offset: Option<u64> = None;
-    if let Some(vb) = &sources.vendor_boot {
-        match recover_kernel_phys_from_vendor_boot(vb) {
-            Ok(info) => {
-                if kernel_phys_load.is_none() {
-                    kernel_phys_load = Some(info.kernel_addr);
-                    phys_source = "vendor_boot header (MediaTek)";
-                    eprintln!(
-                        "info: vendor_boot; kernel_phys_load=0x{:x}",
-                        info.kernel_addr
-                    );
-                } else {
-                    eprintln!(
-                        "info: vendor_boot; kernel_addr=0x{:x} \
-                         (kernel_phys_load already resolved)",
-                        info.kernel_addr
-                    );
-                }
-                if let Some(err) = &info.dtb_error {
+    if effective_family == "exynos" {
+        /* Exynos consumes the facts with the accepted S-Boot rule: the
+         * vendor_boot embedded DTB /memory is the DRAM base (offset), the
+         * load is base + arm64 Image text_offset. The vendor_boot header
+         * kernel_addr is a default here and is ignored. */
+        match vendor_boot_facts.as_ref() {
+            Some(facts) => {
+                if let Some(err) = &facts.dtb_error {
                     eprintln!("warning: vendor_boot embedded DTB unusable: {err}");
                 }
-                match info.source {
-                    PhysOffsetSource::EmbeddedDtb => {
-                        let offset = info.phys_offset.unwrap_or(0);
+                match phys::exynos_phys_from_facts(facts, &image_facts) {
+                    Ok((load, offset)) => {
+                        if kernel_phys_offset.is_none() {
+                            kernel_phys_offset = Some(offset);
+                        }
+                        if kernel_phys_load.is_none() {
+                            kernel_phys_load = Some(load);
+                            phys_source = phys::EXYNOS_PHYS_SOURCE;
+                        }
                         eprintln!(
-                            "info: vendor_boot DTB /memory; \
-                             kernel_phys_offset=0x{offset:x}"
+                            "info: vendor_boot DTB /memory; kernel_phys_offset=0x{offset:x}"
                         );
-                        if let (Some(header), Some(dtb)) = (info.header_offset, info.phys_offset) {
-                            if header != dtb {
-                                eprintln!(
-                                    "warning: header alignment implies \
-                                     kernel_phys_offset=0x{header:x}; the DTB \
-                                     /memory node wins"
-                                );
+                        eprintln!(
+                            "info: exynos S-Boot rule; kernel_phys_load=0x{load:x} \
+                             (DRAM base 0x{offset:x} + text_offset 0x{:x})",
+                            image_facts.text_offset.unwrap_or(0)
+                        );
+                    }
+                    Err(reason) => {
+                        phys_reason = Some(
+                            facts
+                                .dtb_error
+                                .clone()
+                                .map(|err| format!("vendor_boot embedded DTB unusable: {err}"))
+                                .unwrap_or(reason),
+                        );
+                        eprintln!(
+                            "warning: exynos physical layout incomplete: {}",
+                            phys_reason.as_deref().unwrap_or("")
+                        );
+                    }
+                }
+            }
+            None => {
+                phys_reason = Some(
+                    "vendor_boot.img is required to derive the Exynos DRAM base".to_string(),
+                );
+            }
+        }
+        if kernel_phys_offset.is_none() {
+            if let Some(offset) = cli.phys_offset {
+                eprintln!("info: --phys-offset; kernel_phys_offset=0x{offset:x}");
+                kernel_phys_offset = Some(offset);
+            }
+        }
+        if kernel_phys_load.is_none() {
+            if let (Some(offset), Some(text_offset)) =
+                (kernel_phys_offset, image_facts.text_offset)
+            {
+                if let Some(load) = offset.checked_add(text_offset) {
+                    kernel_phys_load = Some(load);
+                    phys_source = phys::EXYNOS_PHYS_SOURCE;
+                    eprintln!(
+                        "info: exynos S-Boot rule; kernel_phys_load=0x{load:x} \
+                         (DRAM base 0x{offset:x} + text_offset 0x{text_offset:x})"
+                    );
+                }
+            }
+        }
+        if kernel_phys_load.is_some() && kernel_phys_offset.is_some() {
+            phys_reason = None;
+        }
+    } else {
+        // vendor_boot.img (MediaTek): kernel_addr supplies kernel_phys_load,
+        // and the DTB in its dtb section supplies kernel_phys_offset from
+        // /memory. The MediaTek consumer lives in vendor_boot_phys_from_facts;
+        // other families do not consume these facts.
+        let mut vendor_boot_phys_offset: Option<u64> = None;
+        if let Some(facts) = vendor_boot_facts.as_ref() {
+            match vendor_boot_phys_from_facts(facts) {
+                Ok(info) => {
+                    if kernel_phys_load.is_none() {
+                        kernel_phys_load = Some(info.kernel_addr);
+                        phys_source = "vendor_boot header (MediaTek)";
+                        eprintln!(
+                            "info: vendor_boot; kernel_phys_load=0x{:x}",
+                            info.kernel_addr
+                        );
+                    } else {
+                        eprintln!(
+                            "info: vendor_boot; kernel_addr=0x{:x} \
+                             (kernel_phys_load already resolved)",
+                            info.kernel_addr
+                        );
+                    }
+                    if let Some(err) = &info.dtb_error {
+                        eprintln!("warning: vendor_boot embedded DTB unusable: {err}");
+                    }
+                    match info.source {
+                        PhysOffsetSource::EmbeddedDtb => {
+                            let offset = info.phys_offset.unwrap_or(0);
+                            eprintln!(
+                                "info: vendor_boot DTB /memory; \
+                                 kernel_phys_offset=0x{offset:x}"
+                            );
+                            if let (Some(header), Some(dtb)) =
+                                (info.header_offset, info.phys_offset)
+                            {
+                                if header != dtb {
+                                    eprintln!(
+                                        "warning: header alignment implies \
+                                         kernel_phys_offset=0x{header:x}; the DTB \
+                                         /memory node wins"
+                                    );
+                                }
                             }
                         }
+                        PhysOffsetSource::HeaderAlignment => {
+                            let offset = info.phys_offset.unwrap_or(0);
+                            eprintln!(
+                                "info: vendor_boot header alignment; \
+                                 kernel_phys_offset=0x{offset:x}"
+                            );
+                        }
+                        PhysOffsetSource::Unset => eprintln!(
+                            "info: vendor_boot; kernel_phys_offset not provable \
+                             (MiB-aligned kernel_addr and no usable embedded DTB); \
+                             pass --dtbo to supply it"
+                        ),
                     }
-                    PhysOffsetSource::HeaderAlignment => {
-                        let offset = info.phys_offset.unwrap_or(0);
-                        eprintln!(
-                            "info: vendor_boot header alignment; \
-                             kernel_phys_offset=0x{offset:x}"
-                        );
-                    }
-                    PhysOffsetSource::Unset => eprintln!(
-                        "info: vendor_boot; kernel_phys_offset not provable \
-                         (MiB-aligned kernel_addr and no usable embedded DTB); \
-                         pass --dtbo to supply it"
-                    ),
+                    vendor_boot_phys_offset = info.phys_offset;
                 }
-                vendor_boot_phys_offset = info.phys_offset;
-            }
-            Err(err) => eprintln!("info: vendor_boot parse failed: {err}; trying other sources"),
-        }
-    }
-    if vendor_boot_phys_offset.is_none() {
-        if let Some(dtbo) = &sources.dtbo {
-            match dtbo::memory_base_from_path(dtbo) {
-                Ok(base) => {
-                    eprintln!("info: dtbo /memory; kernel_phys_offset=0x{base:x}");
-                    vendor_boot_phys_offset = Some(base);
+                Err(err) => {
+                    eprintln!("info: vendor_boot parse failed: {err}; trying other sources")
                 }
-                Err(err) => eprintln!("warning: dtbo parse failed: {err}"),
             }
         }
-    }
-    if vendor_boot_phys_offset.is_none() {
-        if let Some(offset) = cli.phys_offset {
-            eprintln!("info: --phys-offset; kernel_phys_offset=0x{offset:x}");
-            vendor_boot_phys_offset = Some(offset);
+        if vendor_boot_phys_offset.is_none() {
+            if let Some(result) = dtbo_facts.as_ref() {
+                match result {
+                    Ok(facts) => {
+                        if let Some(base) = facts.memory_base {
+                            eprintln!("info: dtbo /memory; kernel_phys_offset=0x{base:x}");
+                            vendor_boot_phys_offset = Some(base);
+                        } else {
+                            eprintln!(
+                                "warning: dtbo parse failed: no /memory node with a reg \
+                                 property in the DTB"
+                            );
+                        }
+                    }
+                    Err(err) => eprintln!("warning: dtbo parse failed: {err}"),
+                }
+            }
+        }
+        kernel_phys_offset = vendor_boot_phys_offset;
+        if kernel_phys_offset.is_none() {
+            if let Some(offset) = cli.phys_offset {
+                eprintln!("info: --phys-offset; kernel_phys_offset=0x{offset:x}");
+                kernel_phys_offset = Some(offset);
+            }
         }
     }
 
@@ -903,16 +1052,6 @@ fn collect_kernel_facts(
         );
     }
 
-    /* The shared template's scope is the series that produced it. The image's
-     * own embedded IKCONFIG is authoritative; the KDP fact is read before the
-     * timer pass because a KDP image has no usable timer endgame. */
-    let kernel_config = match ikconfig::KernelConfig::from_image(&boot.kernel) {
-        Ok(config) => Some(config),
-        Err(err) => {
-            eprintln!("info: embedded IKCONFIG unavailable: {err}");
-            None
-        }
-    };
     let kdp_source = ikconfig::kdp_source(kernel_config.as_ref(), &ks.symbols);
 
     /* The 98260 timer analysis runs on the same parse: one pass, one document.
@@ -1162,6 +1301,10 @@ fn collect_kernel_facts(
         }
     }
 
+    let mut kdp_slide_leak_site: Option<u64> = None;
+    if kdp_source.is_some() {
+        kdp_slide_leak_site = timer::derive::derive_create_site(&boot.kernel, &ks);
+    }
     let symbols = ks.symbols;
     let text_base = kallsyms::unique(&symbols, "_text");
     let base = text_base.or_else(|| kallsyms::unique(&symbols, "_head"));
@@ -1180,14 +1323,6 @@ fn collect_kernel_facts(
             }
         }
     }
-    /* /proc/iomem is deliberately not a source for the physical pair. Its
-     * "Kernel code" start is seeded from _text on some images and _stext on
-     * others (a per-image fact, not a release rule), and its System-RAM base
-     * is not memstart_addr (arm64 rounds that down to ARM64_MEMSTART_ALIGN).
-     * The load comes from xbl_config/uefi/vendor_boot or --phys; the offset
-     * from vendor_boot/dtbo, or stays null for the native's compiled default. */
-    let kernel_phys_offset: Option<u64> = vendor_boot_phys_offset;
-
     let (rel_symbols, sorted_offsets) = relative_symbols(&symbols, base);
     let primitive = ensure_rtmutex_43499_unpatched(&boot.kernel, &rel_symbols, &sorted_offsets);
     /* A CVE-refused image still yields a document when a non-native engine (the
@@ -1231,7 +1366,7 @@ fn collect_kernel_facts(
         .as_deref()
         .is_some_and(family::is_5_10)
         .then(umh::layout_5_10);
-    let umh_facts = if kdp_source.is_some() || cli.umh {
+    let mut umh_facts = if kdp_source.is_some() || cli.umh {
         umh::derive(
             &boot.kernel,
             base,
@@ -1242,7 +1377,35 @@ fn collect_kernel_facts(
     } else {
         None
     };
-    if (kdp_source.is_some() || cli.umh) && umh_facts.is_none() {
+    /* A KDP document with the GhostLock/UMH stage must carry the runtime-slide
+     * leak recipe: the validator requires it. A site that cannot be derived
+     * omits the whole umh block, so the image degrades to a DirtyFrag-only
+     * profile when feasible (and otherwise fails the existing KDP rule) rather
+     * than aborting the extraction. Non-KDP `--umh` lab documents stay
+     * unchanged (no slide_leak, tracefs-free). */
+    let mut slide_leak_failed = false;
+    if kdp_source.is_some() && umh_facts.is_some() {
+        match kdp_slide_leak_site {
+            Some(offset) => {
+                if let Some(facts) = umh_facts.as_mut() {
+                    facts.slide_leak = Some(umh::UmhSlideLeak {
+                        kind: umh::UmhLeakKind::KmemTimerCreate,
+                        offset,
+                    });
+                }
+            }
+            None => {
+                slide_leak_failed = true;
+                umh_facts = None;
+                eprintln!(
+                    "warning: KDP slide-leak site (do_timer_create -> \
+                     kmem_cache_alloc(posix_timers_cache)) not found; the umh \
+                     block is omitted so GhostLock is not offered"
+                );
+            }
+        }
+    }
+    if (kdp_source.is_some() || cli.umh) && umh_facts.is_none() && !slide_leak_failed {
         eprintln!(
             "warning: the KDP-safe stage facts are incomplete \
              (BTF/layout, helper pointer form, or host symbols); no umh block \
@@ -1309,6 +1472,12 @@ fn collect_kernel_facts(
                  kernel_phys_load unset so the runtime derives it"
             );
         }
+    }
+    if effective_family == "unknown"
+        && cli.soc_family.is_none()
+        && phys_source.contains("MediaTek")
+    {
+        effective_family = "mtk";
     }
     /* One canonical line for the app: which source supplied the physical pair.
      * The parse flow uses it to decide whether to ask for the next recommended
@@ -1825,13 +1994,6 @@ fn collect_kernel_facts(
     } else {
         None
     };
-    let effective_family = effective_soc_family(
-        cli,
-        &boot,
-        phys_source,
-        sources.xbl_config.is_some(),
-        sources.uefi.is_some(),
-    );
     let kdp_enabled = kdp_source.is_some();
     Ok(KernelFacts {
         boot,
@@ -1851,6 +2013,7 @@ fn collect_kernel_facts(
         kernel_phys_load,
         kernel_phys_offset,
         phys_source,
+        phys_reason,
         primitive_ok,
         primitive_refusal,
         primitive_error,
@@ -2251,6 +2414,7 @@ fn build_conf_profile(
     let kernel_phys_load = facts.kernel_phys_load;
     let kernel_phys_offset = facts.kernel_phys_offset;
     let phys_source = facts.phys_source;
+    let phys_reason = facts.phys_reason.as_deref();
     let primitive_refusal = &facts.primitive_refusal;
     let umh_facts = &facts.umh_facts;
     let pipeline_facts = &facts.pipeline_facts;
@@ -2803,8 +2967,9 @@ fn build_conf_profile(
              kernel_phys_load and kernel_phys_offset are both required \
              (no compiled default on this platform)"
         );
-        if soc_family == "mtk" {
-            eprintln!("info: sidecar_required=vendor_boot,dtbo");
+        let provider_tokens = phys::phys_sidecar_tokens(soc_family);
+        if !provider_tokens.is_empty() {
+            eprintln!("info: sidecar_required={}", provider_tokens.join(","));
         }
         if let Some(session) = interactive_session.as_deref_mut() {
             if !ambiguous {
@@ -2818,9 +2983,9 @@ fn build_conf_profile(
                         }
                     }
                 }
-                if phys_blocked && soc_family == "mtk" {
-                    for token in ["vendor_boot", "dtbo"] {
-                        if !required_tokens.contains(&token) {
+                if phys_blocked {
+                    for token in phys::phys_sidecar_tokens(soc_family) {
+                        if !required_tokens.contains(token) {
                             required_tokens.push(token);
                         }
                     }
@@ -2836,7 +3001,7 @@ fn build_conf_profile(
                         &'static str,
                     ) = if phys_blocked {
                         (
-                            "phys_pair",
+                            phys::sidecar_reason(soc_family),
                             if timer_open { "timer_only" } else { "no_profile" },
                             if timer_open {
                                 "the physical layout is incomplete, so only the 98260 \
@@ -2881,10 +3046,16 @@ fn build_conf_profile(
             }
         }
         if timer_fragment.is_none() {
-            eprintln!(
-                "error: refusing to write a GhostLock profile without the \
-                 physical pair; attach the missing sidecar image(s)"
-            );
+            match phys_reason {
+                Some(reason) => eprintln!(
+                    "error: refusing to write a GhostLock profile without the \
+                     physical pair: {reason}"
+                ),
+                None => eprintln!(
+                    "error: refusing to write a GhostLock profile without the \
+                     physical pair"
+                ),
+            }
             return Ok(PassOutcome::Exit(8));
         }
         eprintln!(
@@ -3610,6 +3781,7 @@ fn effective_soc_family(
             "mtk" => "mtk",
             "google" => "google",
             "xring" => "xring",
+            "exynos" => "exynos",
             _ => "unknown",
         };
     }
@@ -3633,6 +3805,7 @@ fn soc_family_static(value: &str) -> Result<&'static str> {
         "mtk" => Ok("mtk"),
         "google" => Ok("google"),
         "xring" => Ok("xring"),
+        "exynos" => Ok("exynos"),
         "unknown" => Ok("unknown"),
         other => Err(ExtractError::new(format!(
             "invalid SoC family choice: {other}"
@@ -4022,6 +4195,8 @@ fn classify_soc_family(combined: &str) -> &'static str {
         &["qualcomm", "qcom", "qti", "snapdragon", "sm", "sdm", "msm", "qcs"],
     ) {
         "qcom"
+    } else if tokens_start_with_any(&tokens, &["exynos", "s5e"]) {
+        "exynos"
     } else {
         "unknown"
     }
@@ -4554,7 +4729,7 @@ register provenance across branches; supply it in the profile (see the design do
 
 #[cfg(test)]
 mod tests {
-    use super::{effective_soc_family, selinux_layout, Cli};
+    use super::{classify_soc_family, effective_soc_family, selinux_layout, Cli};
     use clap::Parser;
     use ghostlock_extract::boot::BootImage;
     use std::path::PathBuf;
@@ -4591,6 +4766,17 @@ mod tests {
         assert_eq!(effective_soc_family(&cli_with_family(None), &mtk, "unset", false, false), "mtk");
         assert_eq!(effective_soc_family(&cli_with_family(Some("qcom")), &mtk, "unset", false, false), "qcom");
         assert_eq!(effective_soc_family(&cli_with_family(Some("unknown")), &qc, "xbl_config FDT", true, false), "unknown");
+        assert_eq!(effective_soc_family(&cli_with_family(Some("exynos")), &bare, "unset", false, false), "exynos");
+    }
+
+    #[test]
+    fn soc_classifier_recognises_exynos_without_stealing_samsung_mtk() {
+        assert_eq!(classify_soc_family("Samsung Exynos 1480"), "exynos");
+        assert_eq!(classify_soc_family("Exynos 2400"), "exynos");
+        assert_eq!(classify_soc_family("s5e8845"), "exynos");
+        assert_eq!(classify_soc_family("Samsung MediaTek MT6789"), "mtk");
+        assert_eq!(classify_soc_family("Mediatek MT6897 mt6897"), "mtk");
+        assert_eq!(classify_soc_family("Samsung"), "unknown");
     }
 
     #[test]

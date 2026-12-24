@@ -8,16 +8,6 @@
 #include <stdlib.h>
 #include <string.h>
 
-/* The legacy C++ build could override the tag-B byte with -DVR_TAG_B_OFF; keep
- * that override working now that this module owns the offset. */
-#ifndef VRKO_TAG_B_OFF
-#ifdef VR_TAG_B_OFF
-#define VRKO_TAG_B_OFF VR_TAG_B_OFF
-#else
-#define VRKO_TAG_B_OFF 0x2c
-#endif
-#endif
-
 #ifndef VRKO_FLAGS_WORD_OFF
 #define VRKO_FLAGS_WORD_OFF 0x0
 #endif
@@ -144,7 +134,6 @@ void vrko_plan(unsigned long long task, struct vrko_targets *t)
     if (t == NULL)
         return;
     t->flags_word = task + (unsigned long long)VRKO_FLAGS_WORD_OFF;
-    t->tag_b_word = (task + (unsigned long long)VRKO_TAG_B_OFF) & ~7ULL;
 }
 
 int vrko_clear(const struct vrko_targets *t,
@@ -155,7 +144,5 @@ int vrko_clear(const struct vrko_targets *t,
         return VRKO_CLEAR_FLAGS_FAILED;
     if (write_zero(ctx, t->flags_word, "VR: flags+tagA") != 0)
         return VRKO_CLEAR_FLAGS_FAILED;
-    if (write_zero(ctx, t->tag_b_word, "VR: tagB") != 0)
-        return VRKO_CLEAR_TAGB_FAILED;
     return VRKO_CLEAR_OK;
 }

@@ -259,6 +259,104 @@ int main()
               "order: h1 arm before h1 flags");
     }
 
+    /* The timing verifier: hold-short and hold-unreturned predicates and
+     * the exit-file retune (docs/analysis/timer-timing-verifier-plan.md). */
+    {
+        unsigned long long B = 2000000ull;
+        struct timer_timing t;
+
+        /* kill < h2e: the hold was still held when the kill arrived. */
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 6000000, 9000000, 6500000, B);
+        check(t.hold_short == 0, "timing: kill < h2e is not hold-short");
+        check(t.hold_unreturned == 0, "timing: kill < h2e is not unreturned");
+        check(t.hold_ns == 4000000ull, "timing: hold = h2e - h1");
+        check(t.lever_ns == 1500000ull, "timing: lever = kill - h1");
+        check(t.margin_ns == 2500000ll, "timing: margin = h2e - kill");
+        check(t.dispatch_ns == 500000ull, "timing: dispatch = kill - gone");
+
+        /* kill >= h2e: the hold returned before the kill (issue #60). */
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 6000000, 9000000, 9050000, B);
+        check(t.hold_short == 1, "timing: kill >= h2e is hold-short");
+        check(t.hold_unreturned == 0, "timing: kill >= h2e is not unreturned");
+        check(t.margin_ns == -50000ll, "timing: negative margin on hold-short");
+        check(t.lever_ns == 4050000ull, "timing: hold-short lever");
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 6000000, 9000000, 9000000, B);
+        check(t.hold_short == 1, "timing: kill == h2e is hold-short");
+
+        /* No kill (core_state has no t_kill): never hold-short. */
+        t = timer_timing_eval(TIMER_ARM_D, TIMER_D_PHASE_PRE, 100, 5000000,
+                              5010000, 0, 0, 6000000, 9000000, 0, B);
+        check(t.hold_short == 0, "timing: no kill is not hold-short");
+        check(t.hold_unreturned == 0, "timing: no kill is not unreturned");
+        check(t.lever_ns == 0, "timing: no kill has no lever");
+        check(t.margin_ns == 0, "timing: no kill has no margin");
+
+        /* Missing h2e with a kill: the target died before the second hold
+         * returned (hold-unreturned, fail closed, not retunable). */
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 6000000, 0, 6500000, B);
+        check(t.hold_short == 0, "timing: missing h2e is not hold-short");
+        check(t.hold_unreturned == 1, "timing: kill with missing h2e is unreturned");
+        check(t.hold_ns == 0, "timing: missing h2e has no hold");
+        check(t.lever_ns == 1500000ull, "timing: missing h2e still has lever");
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 6000000, 0, 0, B);
+        check(t.hold_unreturned == 0, "timing: no kill no h2e is not unreturned");
+
+        /* The model bits stay independent: h2e < gone + B flags in mv even
+         * while kill < h2e keeps the hard predicate false. */
+        t = timer_timing_eval(TIMER_ARM_H1, TIMER_D_PHASE_PRE, 0, 5000000,
+                              5010000, 0, 0, 10000000, 9000000, 8500000, B);
+        check(t.hold_short == 0, "timing: kill < h2e stays not hold-short");
+        check((t.mv & TIMER_ORDER_HOLD_SHORT) != 0,
+              "timing: mv carries the checker's hold-short bit");
+    }
+
+    {
+        /* The retune: down only, floor 512, alpha 1/2 of (hold - B). */
+        unsigned long long B = 2000000ull;
+
+        check(is(timer_lever_retune(13000, 110000000ull, 136000000ull, B),
+                 5161),
+              "retune: V80 110/136 -> 5161");
+        check(is(timer_lever_retune(13000, 132857000ull, 137340000ull, B),
+                 6193),
+              "retune: V80 132.8/137.3 -> 6193");
+        check(is(timer_lever_retune(13000, 183535000ull, 283347000ull, B),
+                 4164),
+              "retune: V80 183.5/283.3 -> 4164");
+        check(is(timer_lever_retune(13000, 110000000ull, 50000000ull, B),
+                 13000),
+              "retune: lever already under target is a no-op");
+        check(is(timer_lever_retune(13000, 110000000ull, 1000000000ull, B),
+                 702),
+              "retune: scales down proportionally");
+        check(is(timer_lever_retune(13000, 110000000ull, 2000000000ull, B),
+                 512),
+              "retune: clamps to the floor");
+        check(is(timer_lever_retune(512, 110000000ull, 1000000000ull, B),
+                 512),
+              "retune: floor is sticky");
+        check(is(timer_lever_retune(600, 10000000000ull, 100000000000ull, B),
+                 512),
+              "retune: floor applied from a small count");
+        check(is(timer_lever_retune(13000, 2000000ull, 136000000ull, B),
+                 13000),
+              "retune: hold <= B is a no-op");
+        check(is(timer_lever_retune(13000, 0, 136000000ull, B), 13000),
+              "retune: zero hold is a no-op");
+        check(is(timer_lever_retune(13000, 110000000ull, 0, B), 13000),
+              "retune: zero lever is a no-op");
+        check(is(timer_lever_retune(13000, 110000000ull, 50000000ull, B),
+                 13000),
+              "retune: never raised");
+        check(TIMER_EXIT_FILES_FLOOR == 512u, "retune: floor constant");
+        check(TIMER_RETUNE_MAX == 3u, "retune: cap constant");
+    }
+
     if (failures != 0) {
         std::fprintf(stderr, "%d timer arm failures\n", failures);
         return 1;

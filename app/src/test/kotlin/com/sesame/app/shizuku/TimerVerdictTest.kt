@@ -54,33 +54,41 @@ class TimerVerdictTest {
     }
 
     @Test
-    fun parkedHitIsSuccess() {
+    fun parkedHitRecordIsSuccess() {
+        assertEquals(TimerVerdict.Success, TimerVerdict.parseRecord("GLKVERDICT 1 0"))
+    }
+
+    @Test
+    fun parkedFailureRecordIsItsOwnOutcome() {
+        assertEquals(TimerVerdict.ParkedFailure, TimerVerdict.parseRecord("GLKVERDICT 1 2"))
+    }
+
+    @Test
+    fun timingMissRecordIsItsOwnOutcome() {
+        assertEquals(TimerVerdict.TimingMiss, TimerVerdict.parseRecord("GLKVERDICT 1 5"))
+        assertFalse(TimerVerdict.rootedEvidence("[!] timing: hold-short, retune exhausted"))
+    }
+
+    @Test
+    fun layoutRecordIsLayoutFailure() {
+        assertEquals(TimerVerdict.LayoutLost, TimerVerdict.parseRecord("GLKVERDICT 1 4"))
+    }
+
+    @Test
+    fun logLinesAreNotVerdictRecords() {
         assertEquals(
-            TimerVerdict.Success,
-            TimerVerdict.of(
+            null,
+            TimerVerdict.parseRecord(
                 "[+] done; fake cred page held by this process until reboot (expected)",
             ),
         )
-    }
-
-    @Test
-    fun layoutMarkerIsALayoutFailure() {
         assertEquals(
-            TimerVerdict.LayoutLost,
-            TimerVerdict.of("[-] layout: plant1 exec landed cpu0, victim cpu5"),
+            null,
+            TimerVerdict.parseRecord("[!] no successful plant -- parking without reap (zombie held)"),
         )
-        assertEquals(
-            TimerVerdict.LayoutLost,
-            TimerVerdict.of("[-] layout: no allocatable layout"),
-        )
-    }
-
-    @Test
-    fun layoutFailureIsNotRootEvidence() {
-        assertFalse(
-            TimerVerdict.rootedEvidence(
-                "[-] layout: plant1 exec landed cpu0, victim cpu5",
-            ),
-        )
+        assertEquals(null, TimerVerdict.parseRecord("GLKVERDICT 2 0"))
+        assertEquals(null, TimerVerdict.parseRecord("GLKVERDICT 1 3"))
+        assertEquals(null, TimerVerdict.parseRecord("GLKVERDICT 1"))
+        assertEquals(null, TimerVerdict.parseRecord("GLKVERDICT 1 0 extra"))
     }
 }

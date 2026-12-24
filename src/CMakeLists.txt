@@ -76,6 +76,7 @@ set(SOURCES
         core/support/native_resource.cpp
         core/support/cpu_alloc.c
         core/support/cpu_facts.c
+        core/support/trace_slide.c
 )
 
 add_executable(src ${SOURCES})
@@ -93,6 +94,7 @@ target_include_directories(src PRIVATE
         core/session
         core/support
         core/kernelsnitch
+        timer
         kernels
         ${NDK_INCLUDE_DIRS}
 )

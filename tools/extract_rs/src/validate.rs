@@ -56,6 +56,7 @@ const GHOSTLOCK_KEYS: &[&str] = &[
     "syscall", "carrier", "anchor", "syscalls", "module", "execution",
 ];
 const OPTIONAL_GHOSTLOCK_KEYS: &[&str] = &["umh"];
+const UMH_SLIDE_LEAK_KEYS: &[&str] = &["kind", "offset"];
 const MODULE_KEYS: &[&str] = &["asset", "sha256", "crcs", "vendor_files"];
 const TIMER_KEYS: &[&str] = &[
     "trigger", "match_bits", "sites", "object_size", "task_alloc_size",
@@ -635,6 +636,54 @@ fn umh_stage_complete(document: &Node) -> bool {
         && ["entry_data", "value"].iter().all(|key| has(delivery, key))
 }
 
+/// Shape of `ghostlock.umh.slide_leak` (the KDP runtime-slide leak recipe).
+/// Returns the first problem, or None when the block is valid.
+fn slide_leak_error(leak: &Node) -> Option<String> {
+    let Node::Obj(entries) = leak else {
+        return Some("not an object".to_string());
+    };
+    for (key, _) in entries {
+        if !UMH_SLIDE_LEAK_KEYS.contains(&key.as_str()) {
+            return Some(format!("unknown key {key}"));
+        }
+    }
+    for key in UMH_SLIDE_LEAK_KEYS {
+        if !contains(leak, key) {
+            return Some(format!("missing {key}"));
+        }
+    }
+    match member(leak, "kind") {
+        Some(Node::Str(kind)) if kind == "kmem_timer_create" => {}
+        _ => return Some("kind must be kmem_timer_create".to_string()),
+    }
+    match number(member(leak, "offset")) {
+        Some(offset) if offset > 0 && offset % 4 == 0 => {}
+        _ => {
+            return Some(
+                "offset must be a nonzero 4-byte-aligned image offset".to_string(),
+            )
+        }
+    }
+    None
+}
+
+fn slide_leak_node(document: &Node) -> Option<&Node> {
+    let ghostlock = object_member(document, "ghostlock")?;
+    let umh = member(ghostlock, "umh")?;
+    if !matches!(umh, Node::Obj(_)) {
+        return None;
+    }
+    let leak = member(umh, "slide_leak")?;
+    if is_null(Some(leak)) {
+        return None;
+    }
+    Some(leak)
+}
+
+fn slide_leak_valid(document: &Node) -> bool {
+    slide_leak_node(document).is_some_and(|leak| slide_leak_error(leak).is_none())
+}
+
 fn validate_module(module: &Node, release: Option<&str>, errors: &mut Vec<ValidationError>) {
     check_keys(module, MODULE_KEYS, "ghostlock.module", errors);
     let asset = match member(module, "asset") {
@@ -1038,6 +1087,15 @@ fn validate_ghostlock(
     if let Some(umh) = member(ghostlock, "umh") {
         if !is_null(Some(umh)) && !matches!(umh, Node::Obj(_)) {
             errors.push(ValidationError::new("ghostlock.umh", "not an object"));
+        } else if let Some(leak) = member(umh, "slide_leak") {
+            if !is_null(Some(leak)) {
+                if let Some(problem) = slide_leak_error(leak) {
+                    errors.push(ValidationError::new(
+                        "ghostlock.umh.slide_leak",
+                        problem,
+                    ));
+                }
+            }
         }
     }
     let syscall = match member(ghostlock, "syscall") {
@@ -1312,7 +1370,7 @@ pub fn pipeline_order(document: &Node) -> Vec<String> {
         if dirty {
             order.push("dirtyfrag".to_string());
         }
-        if umh_stage_complete(document) {
+        if umh_stage_complete(document) && slide_leak_valid(document) {
             order.push("ghostlock".to_string());
         }
         return order;
@@ -1593,6 +1651,15 @@ fn validate_core(document: &Node, require_stride: bool) -> Vec<ValidationError> 
                 "a KDP image requires the DirtyFrag ladder or a complete UMH stage",
             ));
         }
+        /* The runtime-slide leak is mandatory for a KDP GhostLock profile:
+         * without it W1's direct-map aliases are wrong on a misaligned boot
+         * (docs/analysis/phys-slide-oracle-plan.md). */
+        if umh_stage_complete(document) && !slide_leak_valid(document) {
+            errors.push(ValidationError::new(
+                "ghostlock.umh.slide_leak",
+                "a KDP GhostLock profile requires a valid slide_leak block",
+            ));
+        }
     }
     if require_stride && requires_w1(document) {
         let heap = kernel.and_then(|kernel| member(kernel, "heap"));
@@ -1695,6 +1762,149 @@ mod tests {
         crate::document::set_stride(&mut mtk, 1024);
         let errors = errors_for(&mtk, true, "mtk", Some("aristotle"));
         assert!(errors.is_empty(), "{errors:?}");
+    }
+
+    /// A KDP document with a complete `umh` stage (diting fixture as the base)
+    /// and an optional `slide_leak` block. `kernel.dirtyfrag` stays `unknown`,
+    /// so the UMH stage is the only KDP engine.
+    fn kdp_umh_document(kdp: bool, slide_leak: Option<Node>) -> Node {
+        let mut document = parse_fixture("diting__5.10.236.document.json");
+        crate::document::set_stride(&mut document, 960);
+        let mut umh_entries = vec![
+            ("text_base_delta".to_string(), Node::Int(0)),
+            ("exec_work".to_string(), Node::Int(1)),
+            ("work_func".to_string(), Node::Int(24)),
+            (
+                "subprocess_info".to_string(),
+                Node::Obj(
+                    ["complete", "path", "argv", "envp", "wait", "init", "cleanup"]
+                        .iter()
+                        .map(|key| (key.to_string(), Node::Int(8)))
+                        .collect(),
+                ),
+            ),
+            (
+                "completion".to_string(),
+                Node::Obj(vec![
+                    ("done".to_string(), Node::Int(0)),
+                    ("wait".to_string(), Node::Int(8)),
+                    ("task_list".to_string(), Node::Int(16)),
+                ]),
+            ),
+            (
+                "carrier".to_string(),
+                Node::Obj(
+                    [
+                        "misc_list", "uinput_misc", "simple_attr_write",
+                        "simple_attr_read", "debugfs_u64_set", "debugfs_u64_get",
+                        "default_llseek", "miscdevice_minor", "miscdevice_fops",
+                        "miscdevice_list", "simple_attr_set", "simple_attr_data",
+                        "simple_attr_fmt", "simple_attr_mutex", "fops_owner",
+                        "fops_llseek", "fops_read", "fops_write",
+                    ]
+                    .iter()
+                    .map(|key| (key.to_string(), Node::Int(8)))
+                    .collect(),
+                ),
+            ),
+            (
+                "delivery".to_string(),
+                Node::Obj(vec![
+                    ("entry_data".to_string(), Node::Int(1)),
+                    ("value".to_string(), Node::Int(2)),
+                ]),
+            ),
+        ];
+        if let Some(leak) = slide_leak {
+            umh_entries.push(("slide_leak".to_string(), leak));
+        }
+        if let Node::Obj(entries) = &mut document {
+            if let Some((_, Node::Obj(kernel))) =
+                entries.iter_mut().find(|(key, _)| key == "kernel")
+            {
+                for (key, value) in kernel.iter_mut() {
+                    if key == "kdp" {
+                        *value = Node::Bool(kdp);
+                    }
+                    if key == "dirtyfrag" {
+                        *value = Node::Str(if kdp { "unknown" } else { "feasible" }.into());
+                    }
+                }
+            }
+            if let Some((_, Node::Obj(ghostlock))) =
+                entries.iter_mut().find(|(key, _)| key == "ghostlock")
+            {
+                ghostlock.push(("umh".to_string(), Node::Obj(umh_entries)));
+            }
+        }
+        document
+    }
+
+    fn valid_slide_leak() -> Node {
+        Node::Obj(vec![
+            ("kind".to_string(), Node::Str("kmem_timer_create".into())),
+            ("offset".to_string(), Node::Int(0x193464)),
+        ])
+    }
+
+    #[test]
+    fn kdp_ghostlock_requires_slide_leak() {
+        let missing = kdp_umh_document(true, None);
+        let errors = errors_for(&missing, true, "qcom", Some("diting"));
+        assert!(
+            errors.iter().any(|error| error.path == "ghostlock.umh.slide_leak"),
+            "{errors:?}"
+        );
+        assert!(!pipeline_order(&missing).iter().any(|name| name == "ghostlock"));
+
+        let valid = kdp_umh_document(true, Some(valid_slide_leak()));
+        let errors = errors_for(&valid, true, "qcom", Some("diting"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(pipeline_order(&valid).iter().any(|name| name == "ghostlock"));
+    }
+
+    #[test]
+    fn malformed_slide_leak_is_rejected() {
+        for leak in [
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str("perf_sample".into())),
+                ("offset".to_string(), Node::Int(0x193464)),
+            ]),
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str("kmem_timer_create".into())),
+                ("offset".to_string(), Node::Int(0)),
+            ]),
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str("kmem_timer_create".into())),
+                ("offset".to_string(), Node::Int(0x193465)),
+            ]),
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str("kmem_timer_create".into())),
+                ("offset".to_string(), Node::Int(0x193464)),
+                ("extra".to_string(), Node::Int(1)),
+            ]),
+            Node::Obj(vec![("kind".to_string(), Node::Str("kmem_timer_create".into()))]),
+            Node::Str("kmem_timer_create".into()),
+        ] {
+            let document = kdp_umh_document(true, Some(leak));
+            let errors = errors_for(&document, true, "qcom", Some("diting"));
+            assert!(
+                errors.iter().any(|error| error.path == "ghostlock.umh.slide_leak"),
+                "{errors:?}"
+            );
+            assert!(
+                !pipeline_order(&document).iter().any(|name| name == "ghostlock"),
+                "a malformed leak must not offer ghostlock"
+            );
+        }
+    }
+
+    #[test]
+    fn non_kdp_umh_lab_document_still_passes_without_slide_leak() {
+        let document = kdp_umh_document(false, None);
+        let errors = errors_for(&document, true, "qcom", Some("diting"));
+        assert!(errors.is_empty(), "{errors:?}");
+        assert!(pipeline_order(&document).iter().any(|name| name == "ghostlock"));
     }
 
     #[test]

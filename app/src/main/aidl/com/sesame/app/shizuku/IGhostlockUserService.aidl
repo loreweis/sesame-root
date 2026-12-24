@@ -44,4 +44,11 @@ interface IGhostlockUserService {
     /* The post-W1 carrier-node selection answer; the service writes the
      * protocol line into the running native process's stdin. */
     void sendCarrierSelection(boolean auto, String first, String second) = 8;
+
+    /* Pre-flight probe for the KDP runtime-slide leak
+     * (docs/analysis/phys-slide-oracle-plan.md): verifies the shell domain can
+     * read one per-CPU raw trace buffer and write the kmem event trigger and
+     * tracing_on, restoring the event/tracing state. Returns "ok" or a
+     * one-line diagnostic. */
+    String probeTracefs() = 9;
 }

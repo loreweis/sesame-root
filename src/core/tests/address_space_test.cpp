@@ -135,6 +135,27 @@ int main() {
         assert(addresses.phys_offset == P0_PHYS_OFFSET);
     }
 
+    /* The runtime physical slide (the F956B ABL misalignment) shifts every
+     * direct-map alias by the recovered delta; the default (0) is unchanged. */
+    {
+        const auto transport = make_transport(0x1000, 0xa8000000ULL, 0x80000000ULL);
+        ghostlock::profile::TargetProfile profile(transport);
+        ResolvedAddresses addresses;
+        assert(addresses.init_for_soc(&profile, SocFamily::Qcom) == 0);
+        assert(addresses.runtime_phys_slide() == 0);
+        assert(addresses.runtime_text_slide() == 0);
+        assert(!addresses.has_runtime_slide());
+        assert(addresses.data_alias(image) ==
+               (static_cast<uintptr_t>(0x28000000ULL + off) | P0_PAGE_OFFSET));
+        addresses.set_runtime_slide(0x1f0000ULL, 0x40000000ULL | 0x1f0000ULL);
+        assert(addresses.has_runtime_slide());
+        assert(addresses.runtime_phys_slide() == 0x1f0000ULL);
+        assert(addresses.runtime_text_slide() == (0x40000000ULL | 0x1f0000ULL));
+        assert(addresses.data_alias(image) ==
+               (static_cast<uintptr_t>(0x28000000ULL + 0x1f0000ULL + off) |
+                P0_PAGE_OFFSET));
+    }
+
     /* Qualcomm 6.12 without a load keeps its version-specific default. */
     {
         const auto transport = make_transport(0x1000, std::nullopt, std::nullopt,

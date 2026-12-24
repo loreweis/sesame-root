@@ -135,6 +135,18 @@ object ProfileResolver {
             listOf("entry_data", "value").all { has(delivery, it) }
     }
 
+    /**
+     * True when the document carries the KDP runtime-slide leak recipe
+     * (`ghostlock.umh.slide_leak`, docs/analysis/phys-slide-oracle-plan.md).
+     * Its shape and the KDP requirement are enforced by the unified Rust
+     * verifier; the app only needs presence for the Shizuku pre-flight.
+     */
+    fun hasSlideLeak(document: Map<String, Any?>): Boolean {
+        val ghostlock = document[GhostlockKey] as? Map<*, *> ?: return false
+        val umh = ghostlock["umh"] as? Map<*, *> ?: return false
+        return umh["slide_leak"] is Map<*, *>
+    }
+
     /** True when the chain needs W1 (module and timer do not). */
     fun requiresW1(order: List<String>): Boolean =
         order.any { it == "ghostlock" || it == "dirtyfrag" }

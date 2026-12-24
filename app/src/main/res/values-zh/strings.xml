@@ -46,6 +46,7 @@
     <string name="parse_required_skip_fail">跳过（无法生成配置）</string>
     <string name="parse_required_skip_timer">跳过（定时器路线不可用）</string>
     <string name="parse_required_phys_vendor_boot_message">本平台无默认物理地址；请附加 vendor_boot.img 提供加载地址与 DRAM 基址。</string>
+    <string name="parse_required_phys_exynos_vendor_boot_message">Exynos DRAM 布局需要 vendor_boot.img：其内嵌 DTB 提供 DRAM 基址，内核加载地址由镜像的 text_offset 加 S-Boot 基址推导。</string>
     <string name="parse_required_phys_dtbo_message">vendor_boot 不含可用 /memory；请附加 dtbo.img 提供 DRAM 基址。</string>
     <string name="parse_required_skipped">已跳过：启动命令行未知，无法推导定时器布局，且该内核的原生路线已修复。</string>
     <string name="parse_required_skipped_phys">物理地址不完整，无法生成配置。</string>
@@ -91,6 +92,9 @@
     <string name="timer_layout_lost_title">定时器路线未启动</string>
     <string name="timer_layout_lost_message">可用 CPU 不足。请重启后重试。</string>
     <string name="timer_notif_layout_text">定时器路线未启动：可用 CPU 不足。请重启后重试。</string>
+    <string name="timer_timing_title">定时器写入时机未命中</string>
+    <string name="timer_timing_message">定时器路线未能在时间窗口内完成写入，自动调整已用尽。请重启后再试；如果反复出现，请导出报告。</string>
+    <string name="timer_notif_timing_text">定时器路线失败：写入时机未命中，请重启后重试。</string>
     <string name="run_layout_lost_title">路线未启动</string>
     <string name="run_layout_lost_message">可用 CPU 不足。请重试；仍失败再重启。</string>
     <string name="run_notif_layout_text">路线未启动：可用 CPU 不足。请重试。</string>
@@ -408,6 +412,10 @@
     <string name="preflight_anchor_boot">本次开机后安装，锚点槽位未知；请重启后再运行。</string>
     <string name="preflight_anchor_spent">锚点槽位已用尽，继续可能损坏内核；请重启。</string>
     <string name="preflight_anchor_grid">锚点状态与配置网格不符，请重启后运行。</string>
+    <string name="preflight_shizuku_title">需要 Shizuku</string>
+    <string name="preflight_shizuku_leak">该配置需要通过 Shizuku 访问 tracefs。请启用 Shizuku 后重试。</string>
+    <string name="preflight_tracefs_title">tracefs 不可用</string>
+    <string name="preflight_tracefs_denied">Shell 无法访问内核 tracefs。该系统无法运行此配置。</string>
     <!-- 运行状态通知：前台服务让攻击进程在 KernelSU 管理器切到前台时不被冻结。 -->
     <string name="run_notif_channel_name">运行状态</string>
     <string name="run_notif_channel_description">攻击进度与结果</string>

@@ -48,10 +48,37 @@ const HOST_FIELDS: &[&str] = &[
     "func", "complete", "path", "argv", "envp", "wait", "init", "cleanup",
 ];
 
+/// The pre-W1 runtime-slide leak selector
+/// (docs/analysis/phys-slide-oracle-plan.md): `kind` picks the whole method
+/// (trace event, raw-record parser and trigger) and `offset` is the image
+/// offset from `_text` of the exposed call site.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UmhLeakKind {
+    KmemTimerCreate,
+}
+
+impl UmhLeakKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::KmemTimerCreate => "kmem_timer_create",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UmhSlideLeak {
+    pub kind: UmhLeakKind,
+    /// Image offset from `_text` of the trace `call_site` pointer.
+    pub offset: u64,
+}
+
 #[derive(Debug, Clone)]
 pub struct UhmFacts {
     /// `_text - KIMAGE_TEXT_BASE`: the native adds this before the slide.
     pub text_base_delta: i64,
+    /// The pre-W1 runtime-slide leak recipe. Present on every KDP document
+    /// (the validator requires it); absent on the non-KDP `--umh` lab shape.
+    pub slide_leak: Option<UmhSlideLeak>,
     /// Image offset of the pointer form the image's own
     /// `call_usermodehelper_setup` stores (plain symbol or `.cfi_jt` stub).
     pub exec_work: u64,
@@ -517,6 +544,7 @@ pub fn derive(
 
     Some(UhmFacts {
         text_base_delta: (base as i64).wrapping_sub(KIMAGE_TEXT_BASE as i64),
+        slide_leak: None,
         exec_work,
         subprocess_info,
         completion,

@@ -40,8 +40,20 @@ internal fun isXringSoc(socName: String): Boolean =
     socTokens(socName).any { it.startsWithAny("xring", "o1") }
 
 /**
+ * True when the runtime SoC string names a Samsung Exynos part. The `s5e*`
+ * token is Samsung's internal SoC id (s5e8845 = Exynos 1480, s5e8825 =
+ * Exynos 1380); `exynos*` is also accepted because properties normally spell
+ * the retail family. A bare `Samsung` token is not enough: Samsung MediaTek
+ * devices (Galaxy A16) must stay MediaTek.
+ */
+internal fun isExynosSoc(socName: String): Boolean =
+    socTokens(socName).any { it.startsWithAny("exynos", "s5e") }
+
+/**
  * The device's SoC family in the extractor's vocabulary (`qcom`, `mtk`,
- * `google`, `xring`, `unknown`). Mirrors the native classifier's precedence.
+ * `google`, `xring`, `exynos`, `unknown`). Mirrors the native classifier's
+ * precedence; `exynos` is an extraction-side classification only (the
+ * native keeps `Unknown`, which already requires an explicit physical pair).
  */
 internal fun socFamilyOf(socName: String, boardPlatform: String = ""): String {
     val combined = listOf(socName, boardPlatform)
@@ -52,6 +64,7 @@ internal fun socFamilyOf(socName: String, boardPlatform: String = ""): String {
         isMediaTekSoc(combined) -> "mtk"
         isXringSoc(combined) -> "xring"
         isQualcommSoc(combined) -> "qcom"
+        isExynosSoc(combined) -> "exynos"
         else -> "unknown"
     }
 }

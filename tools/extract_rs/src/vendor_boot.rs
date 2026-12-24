@@ -55,12 +55,42 @@ pub struct VendorBootPhys {
     pub header_offset: Option<u64>,
 }
 
+/// Header facts read from a `vendor_boot.img` without applying any platform
+/// interpretation. `kernel_addr` is a real load on MediaTek but a default on
+/// Samsung Exynos / Qualcomm / Google; the platform policy decides.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorBootHeaderFacts {
+    pub header_version: u32,
+    pub page_size: u32,
+    pub header_size: u32,
+    pub kernel_addr: u64,
+    pub ramdisk_addr: u64,
+    pub vendor_ramdisk_size: u64,
+    pub dtb_size: u32,
+    pub dtb_addr: u64,
+    pub cmdline: Option<String>,
+}
+
+/// Platform-agnostic facts from a `vendor_boot.img`: its header and the
+/// embedded DTB section (plain FDT or DTBO table). Parsing never rejects the
+/// image for a non-MediaTek `kernel_addr`; a malformed/absent DTB is reported
+/// in `dtb_error` with the header facts still available.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct VendorBootFacts {
+    pub header: VendorBootHeaderFacts,
+    pub dtb: Option<dtbo::DtbFacts>,
+    pub dtb_error: Option<String>,
+}
+
 struct VendorBootHeader {
+    header_version: u32,
     page_size: u32,
     header_size: u32,
     kernel_addr: u64,
+    ramdisk_addr: u64,
     vendor_ramdisk_size: u64,
     dtb_size: u32,
+    dtb_addr: u64,
     cmdline: Option<String>,
 }
 
@@ -156,11 +186,32 @@ pub fn parse_vendor_boot_cmdline(data: &[u8]) -> Result<VendorBootCmdline> {
     })
 }
 
-/// Reads `vendor_boot.img` and derives the physical pair.
+fn header_facts(header: &VendorBootHeader) -> VendorBootHeaderFacts {
+    VendorBootHeaderFacts {
+        header_version: header.header_version,
+        page_size: header.page_size,
+        header_size: header.header_size,
+        kernel_addr: header.kernel_addr,
+        ramdisk_addr: header.ramdisk_addr,
+        vendor_ramdisk_size: header.vendor_ramdisk_size,
+        dtb_size: header.dtb_size,
+        dtb_addr: header.dtb_addr,
+        cmdline: header.cmdline.clone(),
+    }
+}
+
+fn resolve_dtb_facts(dtb: &[u8]) -> (Option<dtbo::DtbFacts>, Option<String>) {
+    match dtbo::facts_from_blob(dtb) {
+        Ok(facts) => (Some(facts), None),
+        Err(err) => (None, Some(err.to_string())),
+    }
+}
+
+/// Reads `vendor_boot.img` into platform-agnostic facts.
 ///
 /// Only the header page and the `dtb` section are read, so a 128 MiB image
 /// costs no more than its 331 KiB DTB.
-pub fn recover_kernel_phys_from_vendor_boot(path: &Path) -> Result<VendorBootPhys> {
+pub fn recover_vendor_boot_facts(path: &Path) -> Result<VendorBootFacts> {
     let mut file = File::open(path)?;
     let file_len = file.metadata()?.len();
     let mut prefix = [0u8; HEADER_PREFIX_SIZE];
@@ -172,9 +223,12 @@ pub fn recover_kernel_phys_from_vendor_boot(path: &Path) -> Result<VendorBootPhy
     })?;
     let header = parse_header(&prefix)?;
     if header.dtb_size == 0 {
-        return resolve(&header, None);
+        return Ok(VendorBootFacts {
+            header: header_facts(&header),
+            dtb: None,
+            dtb_error: None,
+        });
     }
-
     let offset = dtb_section_offset(&header)?;
     let end = offset
         .checked_add(u64::from(header.dtb_size))
@@ -187,16 +241,23 @@ pub fn recover_kernel_phys_from_vendor_boot(path: &Path) -> Result<VendorBootPhy
     let mut dtb = vec![0u8; header.dtb_size as usize];
     file.seek(SeekFrom::Start(offset))?;
     file.read_exact(&mut dtb)?;
-    resolve(&header, Some(&dtb))
+    let (dtb, dtb_error) = resolve_dtb_facts(&dtb);
+    Ok(VendorBootFacts {
+        header: header_facts(&header),
+        dtb,
+        dtb_error,
+    })
 }
 
-/// Derives the physical pair from an in-memory vendor_boot image.
-///
-/// `data` must contain the whole image (the header and the dtb section).
-pub fn parse_vendor_boot(data: &[u8]) -> Result<VendorBootPhys> {
+/// In-memory variant of [`recover_vendor_boot_facts`].
+pub fn parse_vendor_boot_facts(data: &[u8]) -> Result<VendorBootFacts> {
     let header = parse_header(data)?;
     if header.dtb_size == 0 {
-        return resolve(&header, None);
+        return Ok(VendorBootFacts {
+            header: header_facts(&header),
+            dtb: None,
+            dtb_error: None,
+        });
     }
     let offset = dtb_section_offset(&header)?;
     let end = offset
@@ -209,7 +270,68 @@ pub fn parse_vendor_boot(data: &[u8]) -> Result<VendorBootPhys> {
         )));
     }
     let (start, end) = (offset as usize, end as usize);
-    resolve(&header, Some(&data[start..end]))
+    let (dtb, dtb_error) = resolve_dtb_facts(&data[start..end]);
+    Ok(VendorBootFacts {
+        header: header_facts(&header),
+        dtb,
+        dtb_error,
+    })
+}
+
+/// The MediaTek consumer: derives the physical pair from vendor_boot facts.
+///
+/// `kernel_addr` is the absolute load on MediaTek; the embedded DTB
+/// `/memory` supplies the offset. A non-MediaTek header pattern is still an
+/// error here (the platform check lives in this consumer, not the parser).
+pub fn vendor_boot_phys_from_facts(facts: &VendorBootFacts) -> Result<VendorBootPhys> {
+    let mut phys_offset = facts.dtb.as_ref().and_then(|dtb| dtb.memory_base);
+    let mut source = if phys_offset.is_some() {
+        PhysOffsetSource::EmbeddedDtb
+    } else {
+        PhysOffsetSource::Unset
+    };
+    let mut dtb_error = facts.dtb_error.clone();
+    if facts.dtb.is_some() && phys_offset.is_none() && dtb_error.is_none() {
+        dtb_error = Some(
+            "no /memory node with a reg property in the DTB".to_string(),
+        );
+    }
+    let header_offset = match header_phys_offset(facts.header.kernel_addr) {
+        Ok(offset) => offset,
+        Err(err) => {
+            return Err(match dtb_error {
+                Some(dtb) => ExtractError::new(format!("{dtb}; {err}")),
+                None => err,
+            });
+        }
+    };
+    if phys_offset.is_none() {
+        match header_offset {
+            Some(offset) => {
+                phys_offset = Some(offset);
+                source = PhysOffsetSource::HeaderAlignment;
+            }
+            None => source = PhysOffsetSource::Unset,
+        }
+    }
+    Ok(VendorBootPhys {
+        kernel_addr: facts.header.kernel_addr,
+        phys_offset,
+        source,
+        has_dtb: facts.header.dtb_size > 0,
+        dtb_error,
+        header_offset,
+    })
+}
+
+/// Reads `vendor_boot.img` and derives the MediaTek physical pair.
+pub fn recover_kernel_phys_from_vendor_boot(path: &Path) -> Result<VendorBootPhys> {
+    vendor_boot_phys_from_facts(&recover_vendor_boot_facts(path)?)
+}
+
+/// Derives the MediaTek physical pair from an in-memory vendor_boot image.
+pub fn parse_vendor_boot(data: &[u8]) -> Result<VendorBootPhys> {
+    vendor_boot_phys_from_facts(&parse_vendor_boot_facts(data)?)
 }
 
 /// Layout (`vendor_boot_img_hdr_v3/v4` common prefix, little-endian):
@@ -263,12 +385,16 @@ fn parse_header(data: &[u8]) -> Result<VendorBootHeader> {
     let cmdline_text = String::from_utf8_lossy(&cmdline_field[..cmdline_end])
         .trim()
         .to_string();
+    let rd_u64 = |off: usize| u64::from_le_bytes(data[off..off + 8].try_into().unwrap());
     Ok(VendorBootHeader {
+        header_version,
         page_size,
         header_size,
         kernel_addr: u64::from(rd_u32(16)),
+        ramdisk_addr: u64::from(rd_u32(20)),
         vendor_ramdisk_size: u64::from(rd_u32(24)),
         dtb_size,
+        dtb_addr: rd_u64(2104),
         cmdline: (!cmdline_text.is_empty()).then_some(cmdline_text),
     })
 }
@@ -288,55 +414,6 @@ fn dtb_section_offset(header: &VendorBootHeader) -> Result<u64> {
 
 fn align_page(value: u64, page: u64) -> u64 {
     (value + page - 1) & !(page - 1)
-}
-
-fn resolve(header: &VendorBootHeader, dtb: Option<&[u8]>) -> Result<VendorBootPhys> {
-    let mut phys_offset = None;
-    let mut source = PhysOffsetSource::Unset;
-    let mut dtb_error = None;
-    if let Some(blob) = dtb {
-        match dtbo::memory_base(blob) {
-            Ok(base) => {
-                phys_offset = Some(base);
-                source = PhysOffsetSource::EmbeddedDtb;
-            }
-            Err(err) => dtb_error = Some(err.to_string()),
-        }
-    }
-
-    // The pattern check also identifies a MediaTek vendor_boot: `kernel_addr`
-    // is an absolute physical load there, while the Qualcomm samples we have
-    // carry a small relative offset (0x8000). An embedded DTB must not make
-    // such an image look accepted.
-    let header_offset = match header_phys_offset(header.kernel_addr) {
-        Ok(offset) => offset,
-        Err(err) => {
-            return Err(match dtb_error {
-                Some(dtb) => ExtractError::new(format!("{dtb}; {err}")),
-                None => err,
-            });
-        }
-    };
-    if phys_offset.is_none() {
-        match header_offset {
-            Some(offset) => {
-                phys_offset = Some(offset);
-                source = PhysOffsetSource::HeaderAlignment;
-            }
-            // `kernel_addr` is MiB-aligned: consistent with the DRAM base, but
-            // equally with a kernel loaded a whole number of MiB above it.
-            None => source = PhysOffsetSource::Unset,
-        }
-    }
-
-    Ok(VendorBootPhys {
-        kernel_addr: header.kernel_addr,
-        phys_offset,
-        source,
-        has_dtb: header.dtb_size > 0,
-        dtb_error,
-        header_offset,
-    })
 }
 
 /// `kernel_addr` alone can prove the DRAM base only for the ARM64 text-align
@@ -604,5 +681,28 @@ mod tests {
         assert!(parse_vendor_boot(&image).is_err());
         let info = parse_vendor_boot_cmdline(&image).unwrap();
         assert_eq!(info.bootargs, vec!["sched_proxy_exec=0"]);
+    }
+
+    #[test]
+    fn exynos_vendor_boot_facts_keep_the_dtb_despite_the_header_default() {
+        // A55/F34: kernel_addr=0x10008000 is the mkbootimg default, the
+        // embedded DTB carries the Samsung compatible and /memory@80000000.
+        let dtb = crate::dtbo::testutil::build_fdt_with_compatible(
+            &["samsung,armv8", "samsung,s5e8845"],
+            &[(0x8000_0000, 0x8000_0000)],
+        );
+        let image = vendor_boot_with(2048, 2128, 0x1000_8000, 100, Some(&dtb));
+        let facts = parse_vendor_boot_facts(&image).unwrap();
+        assert_eq!(facts.header.kernel_addr, 0x1000_8000);
+        assert_eq!(facts.header.header_version, 4);
+        assert_eq!(facts.header.page_size, 2048);
+        let dtb = facts.dtb.as_ref().expect("embedded DTB facts");
+        assert_eq!(dtb.compatible, vec!["samsung,armv8", "samsung,s5e8845"]);
+        assert_eq!(dtb.memory_base, Some(0x8000_0000));
+        assert_eq!(facts.dtb_error, None);
+        // The MediaTek consumer still refuses this header pattern, but the
+        // facts remain available to the Exynos consumer.
+        let err = vendor_boot_phys_from_facts(&facts).unwrap_err().to_string();
+        assert!(err.contains("refusing to guess"), "{err}");
     }
 }

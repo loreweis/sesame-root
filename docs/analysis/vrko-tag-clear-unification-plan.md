@@ -5,6 +5,17 @@ record).** This is the follow-up to the PD2507 evidence:
 [`VR-KO.md`](../../../VR-KO.md) §4–§6 and the two QEMU labs under
 `external/port/vivo-pd2507-z10turbo-plus-2026-11-29/qemu-vrko/` and `…/qemu-timer/`.
 
+> **Update 2026-12-21 — flags-only clear applied.** The design below records the original
+> two-write policy. The second write at `(child_task+0x2c)&~7` = `task+0x28` has been removed:
+> that word is `thread_info.cpu` on 6.x and `thread_info.scs_sp` on 5.10
+> (`CONFIG_SHADOW_CALL_STACK=y`), while the single 8-byte zero write at `task+0x0`
+> (`thread_info.flags`) already clears tag A (`+0x4` on 6.1, `+0x6` on 6.6/6.12) and the
+> `TIF_SYSCALL_TRACEPOINT` bit that gates the module's `sys_exit` kill handler; the surviving
+> tag B at `+0x2c` is never evaluated. `vrko_targets` now has only `flags_word`;
+> `VRKO_CLEAR_TAGB_FAILED` and `VR_TAG_B_OFF` (`src/core/profile/macros.h`) are gone. Validated
+> in QEMU on PD2507, iQOO 12, 6.12.58 X300 Pro BSP and 5.10.246 forced-on; mechanism and record:
+> [`VR-KO.md`](../../../VR-KO.md) §4.1 and `external/port/vrko-tagfix-qemu-2026-12-21/`.
+
 ## 1. Problem
 
 The vr.ko per-task tag clear exists in exactly one of the two code paths that need it:

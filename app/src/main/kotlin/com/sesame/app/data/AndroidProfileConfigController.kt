@@ -153,6 +153,7 @@ internal class AndroidProfileConfigController(
             pipelineOrder = pipelineOrder,
             module = module,
             invalidPaths = invalidPaths,
+            slideLeak = ProfileResolver.hasSlideLeak(full),
         )
     }
 

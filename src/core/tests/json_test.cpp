@@ -501,6 +501,67 @@ int32_t main(void) {
             return 1;
         }
 
+        if (stage.has_slide_leak() || f.slide_leak.has_value()) {
+            std::fprintf(stderr, "a umh block without slide_leak armed the leak\n");
+            return 1;
+        }
+
+        /* The KDP runtime-slide leak recipe: both members are required, the
+         * kind must be known and the offset a nonzero 4-byte-aligned image
+         * offset. */
+        const char *kDelivery =
+                "\"delivery\": { \"entry_data\": 33552688, "
+                "\"value\": 17094536 }";
+        std::string with_leak(with_umh);
+        if (!replace_all(&with_leak, kDelivery,
+                         std::string(kDelivery) +
+                                 ",\n    \"slide_leak\": { "
+                                 "\"kind\": \"kmem_timer_create\", "
+                                 "\"offset\": 1651812 }")) {
+            std::fprintf(stderr, "the slide_leak insertion did not apply\n");
+            return 1;
+        }
+        profile::kernel_offsets leak_offsets = {};
+        char leak_release[128] = {};
+        if (parse(with_leak, &leak_offsets, leak_release,
+                  sizeof(leak_release)) != 0) {
+            std::fprintf(stderr, "the slide_leak document did not decode\n");
+            return 1;
+        }
+        const profile::TargetProfile leak_stage{leak_offsets};
+        const profile::UmhFacts &lf = leak_stage.umh();
+        if (!leak_stage.has_umh() || !leak_stage.has_slide_leak() ||
+            !lf.slide_leak ||
+            lf.slide_leak->kind != profile::UmhLeakKind::KmemTimerCreate ||
+            lf.slide_leak->offset != 1651812) {
+            std::fprintf(stderr, "slide_leak decode wrong\n");
+            return 1;
+        }
+        {
+            std::string bad(with_leak);
+            if (!replace_all(&bad, "\"kmem_timer_create\"", "\"perf_sample\"") ||
+                !expect_refusal(bad, "unknown slide_leak kind")) {
+                return 1;
+            }
+            bad = with_leak;
+            if (!replace_all(&bad, "\"offset\": 1651812", "\"offset\": 0") ||
+                !expect_refusal(bad, "zero slide_leak offset")) {
+                return 1;
+            }
+            bad = with_leak;
+            if (!replace_all(&bad, "\"offset\": 1651812",
+                             "\"offset\": 1651813") ||
+                !expect_refusal(bad, "unaligned slide_leak offset")) {
+                return 1;
+            }
+            bad = with_leak;
+            if (!replace_all(&bad,
+                             ", \"offset\": 1651812", "") ||
+                !expect_refusal(bad, "missing slide_leak offset")) {
+                return 1;
+            }
+        }
+
         std::string bad_umh(with_umh);
         if (!replace_all(&bad_umh, "\"work_func\": 24",
                          "\"work_func\": 24, \"surprise\": 1") ||

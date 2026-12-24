@@ -34,6 +34,40 @@ namespace ghostlock::memory {
          * P0_PHYS_OFFSET; a profile may override it via kernel_phys_offset. */
         uintptr_t phys_offset = 0;
         target::KernelAddress<target::ImageAddressDomain> init_cred_image;
+        /* Runtime slide recovered before W1 (docs/analysis/phys-slide-oracle-plan.md):
+         * `phys_slide` is the delta added to the profile's static physical load
+         * (every direct-map alias), and `text_slide` is x23 (the full runtime
+         * text displacement, including the low-21 physical misalignment). Both
+         * default to 0: profiles without slide_leak keep their exact prior
+         * behaviour. */
+        uintptr_t phys_slide = 0;
+        uintptr_t text_slide = 0;
+        /* True once the pre-W1 leak committed the slide (an aligned boot's
+         * slide is 0, so value-zero cannot mean "unknown"). */
+        bool runtime_slide_set = false;
+
+        void set_runtime_slide(uint64_t phys, uint64_t text) noexcept {
+            phys_slide = static_cast<uintptr_t>(phys);
+            text_slide = static_cast<uintptr_t>(text);
+            /* Apply the physical correction to the load itself, so the
+             * direct-map translation stays the exact prior code shape (the
+             * route's inlined data_alias instruction counts are a gate). */
+            kernel_phys_load = target::KernelAddress<target::PhysicalAddressDomain>(
+                    kernel_phys_load.value() + phys_slide);
+            runtime_slide_set = true;
+        }
+
+        [[nodiscard]] bool has_runtime_slide() const noexcept {
+            return runtime_slide_set;
+        }
+
+        [[nodiscard]] uintptr_t runtime_phys_slide() const noexcept {
+            return phys_slide;
+        }
+
+        [[nodiscard]] uintptr_t runtime_text_slide() const noexcept {
+            return text_slide;
+        }
 
         int32_t init(const ghostlock::profile::TargetProfile *profile);
 

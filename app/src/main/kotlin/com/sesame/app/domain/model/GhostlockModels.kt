@@ -317,6 +317,12 @@ data class ProfileConfig(
      * (`ghostlock.umh.exec_work`). Only then may a KDP profile run.
      */
     val umhStage: Boolean = false,
+    /**
+     * The resolved profile carries the KDP runtime-slide leak recipe
+     * (`ghostlock.umh.slide_leak`): the pre-W1 tracefs stage needs Shizuku and
+     * a permitted tracefs, checked by the run-start pre-flight.
+     */
+    val slideLeak: Boolean = false,
 ) {
     companion object {
         /** The native syscall vocabulary. */

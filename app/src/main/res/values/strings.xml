@@ -46,6 +46,7 @@
     <string name="parse_required_skip_fail">Skip (no profile can be generated)</string>
     <string name="parse_required_skip_timer">Skip (timer route stays unavailable)</string>
     <string name="parse_required_phys_vendor_boot_message">No default physical addresses on this platform; attach vendor_boot.img to supply the load address and DRAM base.</string>
+    <string name="parse_required_phys_exynos_vendor_boot_message">Exynos DRAM layout needs vendor_boot.img: its embedded DTB supplies the DRAM base, and the kernel load address is derived from the image text_offset plus the S-Boot base.</string>
     <string name="parse_required_phys_dtbo_message">vendor_boot carries no usable /memory; attach dtbo.img for the DRAM base.</string>
     <string name="parse_required_skipped">Skipped: the boot command line is unknown, so the timer layout cannot be derived, and the native route is patched on this kernel.</string>
     <string name="parse_required_skipped_phys">Physical layout incomplete; no profile can be generated.</string>
@@ -95,6 +96,9 @@
     <string name="timer_layout_lost_title">Timer route did not start</string>
     <string name="timer_layout_lost_message">Not enough usable CPUs. Reboot, then retry.</string>
     <string name="timer_notif_layout_text">Timer route did not start: not enough usable CPUs. Reboot, then retry.</string>
+    <string name="timer_timing_title">Timer write timing missed</string>
+    <string name="timer_timing_message">The timer route could not land its write in time and automatic tuning ran out. Reboot before trying again; export the report if it happens again.</string>
+    <string name="timer_notif_timing_text">Timer route failed: the write timing missed; reboot before retrying.</string>
     <!-- The GhostLock carrier plants nothing on a layout loss and has no
          boot contract, so the same failure is retried in the same boot. -->
     <string name="run_layout_lost_title">Route did not start</string>
@@ -414,6 +418,10 @@
     <string name="preflight_anchor_boot">Installed after this boot; anchor slots unknown. Reboot, then run.</string>
     <string name="preflight_anchor_spent">Anchor slots are spent; continuing could corrupt kernel data. Reboot.</string>
     <string name="preflight_anchor_grid">The anchor state does not match the slot grid; reboot, then run.</string>
+    <string name="preflight_shizuku_title">Shizuku required</string>
+    <string name="preflight_shizuku_leak">This profile needs Shizuku for the tracefs slide leak. Enable Shizuku and run again.</string>
+    <string name="preflight_tracefs_title">tracefs unavailable</string>
+    <string name="preflight_tracefs_denied">Shell cannot access kernel tracefs. This profile cannot run on this system.</string>
     <!-- Run-status notification: the foreground service keeps the attack out of
          the cached (freezable) state while the KernelSU manager is in front. -->
     <string name="run_notif_channel_name">Run status</string>

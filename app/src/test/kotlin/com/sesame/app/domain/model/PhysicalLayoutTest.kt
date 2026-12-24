@@ -150,13 +150,19 @@ class PhysicalLayoutTest {
     }
 
     @Test
-    fun `soc family mirrors the native classifier`() {
+    fun `soc family classifies extraction platforms and keeps samsung mtk distinct`() {
         assertEquals("qcom", socFamilyOf("QTI SM8475", "taro"))
         assertEquals("qcom", socFamilyOf("Qualcomm SM8650"))
         assertEquals("mtk", socFamilyOf("Mediatek MT6897", "mt6897"))
+        assertEquals("mtk", socFamilyOf("Mediatek MT6789", "mt6789"))
+        assertEquals("mtk", socFamilyOf("Samsung MediaTek MT6789"))
         assertEquals("google", socFamilyOf("Google Tensor G4"))
         assertEquals("xring", socFamilyOf("Xring O1"))
+        assertEquals("exynos", socFamilyOf("Samsung Exynos 1480", "exynos1480"))
+        assertEquals("exynos", socFamilyOf("Exynos 2400"))
+        assertEquals("exynos", socFamilyOf("Samsung S5E8845"))
         assertEquals("unknown", socFamilyOf("Unisoc T606", "ums9230"))
+        assertEquals("unknown", socFamilyOf("Samsung"))
         assertEquals("unknown", socFamilyOf(""))
     }
 

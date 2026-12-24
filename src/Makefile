@@ -18,7 +18,8 @@ else
 endif
 
 C_SRCS := core/profile/json.c core/vrko/vrko_tag.c \
-  core/support/cpu_alloc.c core/support/cpu_facts.c
+  core/support/cpu_alloc.c core/support/cpu_facts.c \
+  core/support/trace_slide.c
 
 CXX_SRCS := \
   core/main.cpp \
@@ -106,7 +107,7 @@ TARGET_CONFIG ?= kernel/target.h
 
 COMMON_FLAGS := -O2 -flto -Wall -Wextra -Wconversion -Wsign-conversion \
   -Wno-unused-parameter -Wno-sign-compare -Wno-unused-function \
-  -Icore -I$(NATIVE_BUILD_DIR) -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\"
+  -Icore -Itimer -I$(NATIVE_BUILD_DIR) -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\"
 CFLAGS := $(COMMON_FLAGS) -std=gnu11
 CXXFLAGS := $(COMMON_FLAGS) -std=c++23 -fno-rtti
 LDFLAGS := -fPIE -pie -pthread -flto -static-libstdc++
@@ -140,8 +141,8 @@ DFPROBE_SRC := core/probe/dfprobe.c
 # evidence build; the tool uses raw syscalls and needs no newer surface.
 TIMER_API ?= 24
 TIMER_CC := $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/aarch64-linux-android$(TIMER_API)-clang
-TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
-TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h timer/profile_fields.h timer/arm_mode.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
+TIMER_SRC := timer/timer.c core/support/cpu_alloc.c core/support/cpu_facts.c core/support/trace_slide.c timer/profile_fields.c core/profile/json.c core/vrko/vrko_tag.c
+TIMER_HDR := core/support/cpu_alloc.h core/support/cpu_facts.h core/support/trace_slide.h timer/profile_fields.h timer/arm_mode.h timer/slide_scan.h timer/stat_line.h timer/kbuilds.h $(wildcard timer/kbuilds/*.h) core/profile/json.h core/vrko/vrko_tag.h
 TIMER_BIN := $(NATIVE_BUILD_DIR)/timer
 
 .PHONY: all ghostlock dfprobe timer clean product
@@ -156,7 +157,7 @@ $(TIMER_BIN): $(TIMER_SRC) $(TIMER_HDR) $(HANDOFF_HDR) Makefile
 	@echo "Using timer compiler: $(TIMER_CC)"
 	@mkdir -p $(dir $@)
 	$(TIMER_CC) -O2 -g -Wall -Wextra -Wno-unused-parameter -static \
-	  -Icore -I$(NATIVE_BUILD_DIR) -o $@ $(TIMER_SRC) -lz -pthread
+	  -Icore -Itimer -I$(NATIVE_BUILD_DIR) -o $@ $(TIMER_SRC) -lz -pthread
 
 dfprobe: $(DFPROBE_BIN)
 
@@ -216,12 +217,12 @@ NATIVE_HOST_TESTS := \
   kernelsnitch_scan_bounds_test route_controller_test pi_race_test \
   tcp_zerocopy_route_test select_stack_route_test sigreturn_route_test \
   target_constants_test native_resource_test \
-  json_test timer_profile_test timer_arm_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
+  json_test timer_profile_test timer_arm_test timer_slide_test futex_hash_test scan_grid_test stride_verify_test slab_order_test \
   number_parse_test runtime_paths_test runtime_config_test handoff_probe_test victim_context_test \
   victim_spin_test vrko_tag_test umh_stage_test \
   run_state_test address_space_test cpp_link_probe_test compat_bitmap_test dirtyfrag_verdict_test \
   anchor_align_test cpu_select_test cpu_pin_test cpu_alloc_test \
-  carrier_nodes_test umh_handoff_test
+  carrier_nodes_test umh_handoff_test slide_leak_test
 
 native-host-tests: $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)) handoff-script-test
 	@status=0; for test in $(addprefix $(HOST_BUILD_DIR)/,$(NATIVE_HOST_TESTS)); do $$test || status=1; done; exit $$status
@@ -262,9 +263,10 @@ HOST_ATTACK_DATAFLOW_SOURCES := \
   core/support/native_resource.cpp \
   core/support/run_state.cpp \
   core/support/cpu_alloc.c \
-  core/support/cpu_facts.c
+  core/support/cpu_facts.c \
+  core/support/trace_slide.c
 
-HOST_ATTACK_DATAFLOW_INCLUDES := -Icore/tests/host/include -Icore/tests/host -Icore \
+HOST_ATTACK_DATAFLOW_INCLUDES := -Icore/tests/host/include -Icore/tests/host -Icore -Itimer \
   -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\"
 
 .PHONY: host-attack-dataflow-test
@@ -284,7 +286,7 @@ lint-tidy: $(HANDOFF_HDR)
 	@status=0; for f in $(CXX_SRCS); do \
 	  $(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/bin/clang-tidy "$$f" \
 	    --warnings-as-errors='*' -- \
-	    -std=c++23 -fno-rtti -Icore -I$(NATIVE_BUILD_DIR) \
+	    -std=c++23 -fno-rtti -Icore -Itimer -I$(NATIVE_BUILD_DIR) \
 	    --target=aarch64-linux-android$(API) \
 	    --sysroot=$(NDK_ROOT)/toolchains/llvm/prebuilt/$(PREBUILT)/sysroot \
 	    -DTARGET_CONFIG_H=\"$(TARGET_CONFIG)\" || status=1; \
@@ -393,6 +395,14 @@ $(HOST_BUILD_DIR)/timer_profile_test: core/tests/timer_profile_test.cpp timer/pr
 $(HOST_BUILD_DIR)/timer_arm_test: core/tests/timer_arm_test.cpp timer/arm_mode.h timer/stat_line.h
 	@mkdir -p $(HOST_BUILD_DIR)
 	$(HOST_CXX) $(HOST_CXXFLAGS) -Itimer core/tests/timer_arm_test.cpp -o $@
+
+$(HOST_BUILD_DIR)/timer_slide_test: core/tests/timer_slide_test.cpp timer/slide_scan.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Itimer core/tests/timer_slide_test.cpp -o $@
+
+$(HOST_BUILD_DIR)/slide_leak_test: core/tests/slide_leak_test.cpp core/support/trace_slide.c core/support/trace_slide.h timer/slide_scan.h
+	@mkdir -p $(HOST_BUILD_DIR)
+	$(HOST_CXX) $(HOST_CXXFLAGS) -Icore -Itimer core/tests/slide_leak_test.cpp core/support/trace_slide.c -o $@
 
 $(HOST_BUILD_DIR)/payload_builder_test: core/tests/payload_builder_test.cpp core/memory/payload_builder.cpp core/memory/payload_builder.h
 	@mkdir -p $(HOST_BUILD_DIR)

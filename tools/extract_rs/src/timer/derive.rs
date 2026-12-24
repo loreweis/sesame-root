@@ -1033,17 +1033,15 @@ fn posix_cache_from_init(kernel: &[u8], syms: &Symbols) -> Option<u64> {
     None
 }
 
-/// The two trace sites, without the BTF layout.
-fn derive_sites(
-    kernel: &[u8],
-    syms: &Symbols,
-    notes: &mut Vec<String>,
-) -> (Option<TraceSites>, BTreeMap<String, Source>) {
-    let mut sources = BTreeMap::new();
+/// The `kmem:kmem_cache_alloc` call site of `do_timer_create`'s
+/// `posix_timers_cache` allocation (the return address after the `bl`, which
+/// `_RET_IP_` reports). An image offset from `_text`, derived from the image
+/// alone — independent of the timer verdict and of KDP suppression.
+fn create_site(kernel: &[u8], syms: &Symbols) -> Option<(u64, String)> {
     let timer_cache = syms
         .rel("posix_timers_cache")
         .or_else(|| posix_cache_from_init(kernel, syms));
-    let timer = timer_cache.and_then(|cache| {
+    timer_cache.and_then(|cache| {
         low21_site_rel(
             kernel,
             syms,
@@ -1051,7 +1049,25 @@ fn derive_sites(
             cache,
             &["kmem_cache_alloc_noprof", "kmem_cache_alloc"],
         )
-    });
+    })
+}
+
+/// The `kmem_timer_create` slide-leak site for a KDP profile
+/// (`ghostlock.umh.slide_leak`): `do_timer_create` -> `posix_timers_cache`
+/// allocation. Derived even when the timer analysis is suppressed.
+pub fn derive_create_site(kernel: &[u8], ks: &Kallsyms) -> Option<u64> {
+    let syms = Symbols::new(ks).ok()?;
+    create_site(kernel, &syms).map(|(site, _)| site)
+}
+
+/// The two trace sites, without the BTF layout.
+fn derive_sites(
+    kernel: &[u8],
+    syms: &Symbols,
+    notes: &mut Vec<String>,
+) -> (Option<TraceSites>, BTreeMap<String, Source>) {
+    let mut sources = BTreeMap::new();
+    let timer = create_site(kernel, syms);
     let mut task = low21_site(
         kernel,
         syms,

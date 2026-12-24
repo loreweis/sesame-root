@@ -1589,6 +1589,8 @@ class GhostlockViewModel(
                             0 -> "result: timer route completed"
                             TimerVerdict.LayoutLost ->
                                 "result: timer route did not start (not enough usable CPUs)"
+                            TimerVerdict.TimingMiss ->
+                                "result: timer route failed (timing rendezvous missed)"
                             else -> "result: timer route failed (exit code=$code)"
                         },
                     )
@@ -1608,6 +1610,16 @@ class GhostlockViewModel(
                                     dialog = AppDialog.Notice(
                                         titleRes = R.string.timer_layout_lost_title,
                                         messageRes = R.string.timer_layout_lost_message,
+                                    ),
+                                ),
+                            )
+                        }
+                        TimerVerdict.TimingMiss -> mutableState.update {
+                            it.copy(
+                                overlay = it.overlay.copy(
+                                    dialog = AppDialog.Notice(
+                                        titleRes = R.string.timer_timing_title,
+                                        messageRes = R.string.timer_timing_message,
                                     ),
                                 ),
                             )
@@ -1929,6 +1941,7 @@ class GhostlockViewModel(
         val message = application.getString(
             when {
                 code == TimerVerdict.LayoutLost -> R.string.timer_notif_layout_text
+                code == TimerVerdict.TimingMiss -> R.string.timer_notif_timing_text
                 code == RunVerdict.LayoutLost -> R.string.run_notif_layout_text
                 rooted && dirtyfrag -> R.string.run_notif_success_text_dirtyfrag
                 rooted -> R.string.run_notif_success_text_ghostlock
@@ -2152,6 +2165,14 @@ class GhostlockViewModel(
                 /* Handled above; kept for the exhaustive assignment. */
                 title = R.string.preflight_app_list_title
                 message = R.string.manager_picker_empty
+            }
+            PreflightFailure.SHIZUKU_REQUIRED -> {
+                title = R.string.preflight_shizuku_title
+                message = R.string.preflight_shizuku_leak
+            }
+            PreflightFailure.TRACEFS_DENIED -> {
+                title = R.string.preflight_tracefs_title
+                message = R.string.preflight_tracefs_denied
             }
         }
         showNotice(title, message)
@@ -2932,6 +2953,8 @@ class GhostlockViewModel(
                 R.string.parse_required_vendor_boot_title
             }
             messageRes = when {
+                question.reason == "phys_pair_exynos" ->
+                    R.string.parse_required_phys_exynos_vendor_boot_message
                 question.reason == "phys_pair" && question.image == "dtbo" ->
                     R.string.parse_required_phys_dtbo_message
                 question.reason == "phys_pair" ->

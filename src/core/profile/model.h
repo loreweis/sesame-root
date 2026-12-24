@@ -304,8 +304,24 @@ namespace ghostlock::profile {
         std::optional<uint64_t> value;
     };
 
+    /* The pre-W1 runtime-slide leak recipe
+     * (docs/analysis/phys-slide-oracle-plan.md): `kind` picks the trace event,
+     * raw-record parser and trigger; `offset` is the image offset from `_text`
+     * of the exposed `call_site` pointer. Optional in the document format; the
+     * unified validator requires it for a KDP GhostLock profile. Both members
+     * are set when the block is present. */
+    enum class UmhLeakKind : uint8_t {
+        KmemTimerCreate = 1,
+    };
+
+    struct UmhSlideLeak {
+        UmhLeakKind kind = UmhLeakKind::KmemTimerCreate;
+        uint64_t offset = 0;
+    };
+
     struct UmhFacts {
         std::optional<int64_t> text_base_delta;
+        std::optional<UmhSlideLeak> slide_leak;
         std::optional<uint64_t> exec_work;
         std::optional<uint32_t> work_func;
         std::optional<uint32_t> sub_work;
@@ -666,6 +682,14 @@ namespace ghostlock::profile {
         /* The KDP-safe stage facts. A profile without a complete core set has
          * no stage: the caller must not substitute defaults. */
         [[nodiscard]] const UmhFacts &umh() const noexcept { return values_.umh; }
+
+        [[nodiscard]] bool has_slide_leak() const noexcept {
+            return loaded_ && values_.umh.slide_leak.has_value();
+        }
+
+        [[nodiscard]] std::optional<UmhSlideLeak> slide_leak() const noexcept {
+            return loaded_ ? values_.umh.slide_leak : std::nullopt;
+        }
 
         /* The optional carrier-node override (empty when unstated). When it is
          * absent or unusable the stage selects a pair at exploit time. */

@@ -22,30 +22,140 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - name: Mark and close stale issues
-        uses: actions/stale@v11
+        uses: actions/github-script@v7
         with:
-          # Only issues a maintainer has put in "awaiting-response" are touched;
-          # pull requests are never stale-closed by this workflow.
-          only-issue-labels: awaiting-response
-          stale-issue-label: stale
-          exempt-all-assignees: true
-          days-before-issue-stale: 7
-          days-before-issue-close: 7
-          days-before-pr-stale: -1
-          days-before-pr-close: -1
-          remove-stale-when-updated: true
-          operations-per-run: 100
-          close-issue-reason: not_planned
-          stale-issue-message: |
-            This issue is waiting for a response. It will be closed in 7 days unless there is new activity.
+          script: |
+            // Only issues a maintainer has put in "awaiting-response" are
+            // touched; pull requests are never stale-closed by this workflow.
+            // This replaces actions/stale because that action treats any
+            // comment (including a maintainer's reply) as activity that resets
+            // the timer and removes the stale label. Here activity is a
+            // comment from someone other than a maintainer/bot (i.e. the
+            // reporter), so a maintainer reply does not keep the issue open.
+            const waitingLabel = 'awaiting-response';
+            const staleLabel = 'stale';
+            const daysBeforeStale = 7;
+            const daysBeforeClose = 7;
+            const DAY = 24 * 60 * 60 * 1000;
+            const owner = context.repo.owner;
+            const repo = context.repo.repo;
+            const now = Date.now();
 
-            此 issue 正在等待回复；若 7 天内没有新的进展，将被自动关闭。
-          close-issue-message: |
-            Closing for no response. If the problem still reproduces, comment or open a new issue with a fresh exported report.
+            const staleMessage = `This issue is waiting for a response. It will be closed in 7 days unless there is new activity.
 
-            因长时间未回复，自动关闭。若问题仍然存在，请评论或携带新的导出报告重新提交 issue。
+            此 issue 正在等待回复；若 7 天内没有新的进展，将被自动关闭。`;
 
-      # Closes made by actions/stale use GITHUB_TOKEN, so they do not trigger the
+            const closeMessage = `Closing for no response. If the problem still reproduces, comment or open a new issue with a fresh exported report.
+
+            因长时间未回复，自动关闭。若问题仍然存在，请评论或携带新的导出报告重新提交 issue。`;
+
+            const maintainerAssociations = new Set(['OWNER', 'MEMBER', 'COLLABORATOR']);
+
+            // Maintainer replies (and bot comments) are not activity.
+            function isMaintainer(user, association) {
+              if (!user) return true;
+              if (user.type === 'Bot') return true;
+              if (maintainerAssociations.has(association)) return true;
+              return (user.login || '').toLowerCase() === owner.toLowerCase();
+            }
+
+            async function removeLabelIfPresent(number, name) {
+              try {
+                await github.rest.issues.removeLabel({
+                  owner, repo, issue_number: number, name,
+                });
+              } catch (err) {
+                if (err.status !== 404) throw err;
+              }
+            }
+
+            const issues = await github.paginate(github.rest.issues.listForRepo, {
+              owner, repo, state: 'open', labels: waitingLabel, per_page: 100,
+            });
+
+            for (const issue of issues) {
+              if (issue.pull_request) continue;
+              const number = issue.number;
+              const labels = new Set(issue.labels.map((l) => l.name));
+
+              const [comments, events] = await Promise.all([
+                github.paginate(github.rest.issues.listComments, {
+                  owner, repo, issue_number: number, per_page: 100,
+                }),
+                github.paginate(github.rest.issues.listEvents, {
+                  owner, repo, issue_number: number, per_page: 100,
+                }),
+              ]);
+
+              // Waiting starts when the label was applied, or at the last
+              // reporter activity, whichever is later.
+              let lastActivity = Date.parse(issue.created_at);
+              let staleSince = null;
+
+              for (const event of events) {
+                const at = Date.parse(event.created_at);
+                const label = event.label && event.label.name;
+                if (event.event === 'labeled' && label === waitingLabel) {
+                  lastActivity = Math.max(lastActivity, at);
+                } else if (event.event === 'labeled' && label === staleLabel) {
+                  staleSince = Math.max(staleSince ?? 0, at);
+                } else if (event.event === 'unlabeled' && label === staleLabel) {
+                  // A maintainer manually removing "stale" restarts the timer.
+                  // (The bot's own removal follows a reporter comment, which
+                  // is already counted below.)
+                  const actor = event.actor;
+                  const isOwner = actor &&
+                    actor.type !== 'Bot' &&
+                    (actor.login || '').toLowerCase() === owner.toLowerCase();
+                  if (isOwner) lastActivity = Math.max(lastActivity, at);
+                } else if (event.event === 'reopened') {
+                  const actor = event.actor;
+                  if (actor && actor.type !== 'Bot' &&
+                      (actor.login || '').toLowerCase() !== owner.toLowerCase()) {
+                    lastActivity = Math.max(lastActivity, at);
+                  }
+                }
+              }
+
+              for (const comment of comments) {
+                if (isMaintainer(comment.user, comment.author_association)) continue;
+                lastActivity = Math.max(lastActivity, Date.parse(comment.created_at));
+              }
+
+              if (labels.has(staleLabel)) {
+                // Reporter activity since it was marked stale un-stales it.
+                if (staleSince === null) {
+                  staleSince = lastActivity + daysBeforeStale * DAY;
+                }
+                if (lastActivity > staleSince) {
+                  core.info(`#${number}: new reporter activity, removing stale label`);
+                  await removeLabelIfPresent(number, staleLabel);
+                  continue;
+                }
+                if (now - staleSince >= daysBeforeClose * DAY) {
+                  core.info(`#${number}: closing stale issue`);
+                  await github.rest.issues.createComment({
+                    owner, repo, issue_number: number, body: closeMessage,
+                  });
+                  await github.rest.issues.update({
+                    owner, repo, issue_number: number,
+                    state: 'closed', state_reason: 'not_planned',
+                  });
+                  await removeLabelIfPresent(number, staleLabel);
+                  await removeLabelIfPresent(number, waitingLabel);
+                }
+              } else if (now - lastActivity >= daysBeforeStale * DAY) {
+                core.info(`#${number}: marking stale`);
+                await github.rest.issues.addLabels({
+                  owner, repo, issue_number: number, labels: [staleLabel],
+                });
+                await github.rest.issues.createComment({
+                  owner, repo, issue_number: number, body: staleMessage,
+                });
+              }
+            }
+
+      # Closes made by the script use GITHUB_TOKEN, so they do not trigger the
       # issues:closed workflow run below; sweep them here in the same run.
       - name: Remove awaiting-response from closed issues
         uses: actions/github-script@v7

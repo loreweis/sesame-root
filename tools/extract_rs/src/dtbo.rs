@@ -219,6 +219,227 @@ pub fn dtb_chosen_bootargs(dtb: &[u8]) -> Result<Option<String>> {
     Ok(bootargs)
 }
 
+/// Platform-agnostic facts carried by a DTB: the root `compatible` list,
+/// the lowest `/memory` region, and `/chosen/bootargs`. Parsed without
+/// requiring any platform's interpretation.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct DtbFacts {
+    /// Root `compatible` strings, in FDT property order (case preserved).
+    pub compatible: Vec<String>,
+    pub memory_base: Option<u64>,
+    pub memory_size: Option<u64>,
+    pub bootargs: Vec<String>,
+}
+
+/// Reads one FDT for its platform-agnostic facts. A DTB with no `/memory`
+/// node is a valid result (`memory_base = None`), unlike [`dtb_memory_base`].
+pub fn dtb_facts(dtb: &[u8]) -> Result<DtbFacts> {
+    let header = FdtHeader::parse(dtb)?;
+    let struct_end = header.off_struct + header.size_struct;
+    let strings_end = header.off_strings + header.size_strings;
+
+    struct Node {
+        name: String,
+        depth: usize,
+        parent_ac: u32,
+        parent_sc: u32,
+        child_ac: u32,
+        child_sc: u32,
+        reg: Option<Vec<u8>>,
+        is_memory: bool,
+    }
+
+    let mut stack: Vec<Node> = Vec::new();
+    let mut facts = DtbFacts::default();
+    let mut regions: Vec<(u64, u64)> = Vec::new();
+    let mut pos = header.off_struct;
+    let mut terminated = false;
+    while pos + 4 <= struct_end {
+        let token = rd_be_u32(dtb, pos)?;
+        match token {
+            FDT_BEGIN_NODE => {
+                let name_start = pos + 4;
+                let nul = dtb[name_start..struct_end]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| name_start + i)
+                    .ok_or_else(|| ExtractError::new("unterminated FDT node name"))?;
+                let name = std::str::from_utf8(&dtb[name_start..nul])
+                    .map_err(|_| ExtractError::new("non-ascii FDT node name"))?
+                    .to_string();
+                let (parent_ac, parent_sc) = match stack.last() {
+                    Some(parent) => (parent.child_ac, parent.child_sc),
+                    None => (2, 1),
+                };
+                let depth = stack.len();
+                stack.push(Node {
+                    name,
+                    depth,
+                    parent_ac,
+                    parent_sc,
+                    child_ac: 2,
+                    child_sc: 1,
+                    reg: None,
+                    is_memory: false,
+                });
+                pos = align4(nul + 1);
+            }
+            FDT_END_NODE => {
+                let node = stack
+                    .pop()
+                    .ok_or_else(|| ExtractError::new("FDT end-node without a node"))?;
+                if node.depth == 1
+                    && (node.is_memory || node.name == "memory" || node.name.starts_with("memory@"))
+                {
+                    if let Some(reg) = &node.reg {
+                        regions.extend(reg_regions(reg, node.parent_ac, node.parent_sc)?);
+                    }
+                }
+                pos += 4;
+            }
+            FDT_PROP => {
+                let size = rd_be_u32(dtb, pos + 4)? as usize;
+                let name_off = rd_be_u32(dtb, pos + 8)? as usize;
+                let value_start = pos + 12;
+                let value_end = value_start
+                    .checked_add(size)
+                    .filter(|end| *end <= struct_end)
+                    .ok_or_else(|| ExtractError::new("FDT property runs past the struct block"))?;
+                let name_pos = header.off_strings + name_off;
+                if name_off >= header.size_strings || name_pos >= strings_end {
+                    return Err(ExtractError::new(
+                        "FDT property name is outside the strings block",
+                    ));
+                }
+                let name_end = dtb[name_pos..strings_end]
+                    .iter()
+                    .position(|b| *b == 0)
+                    .map(|i| name_pos + i)
+                    .ok_or_else(|| ExtractError::new("unterminated FDT property name"))?;
+                let name = std::str::from_utf8(&dtb[name_pos..name_end])
+                    .map_err(|_| ExtractError::new("non-ascii FDT property name"))?;
+                let node = stack
+                    .last_mut()
+                    .ok_or_else(|| ExtractError::new("FDT property outside a node"))?;
+                let raw = &dtb[value_start..value_end];
+                match name {
+                    "#address-cells" if size == 4 => {
+                        node.child_ac = rd_be_u32(dtb, value_start)?;
+                    }
+                    "#size-cells" if size == 4 => {
+                        node.child_sc = rd_be_u32(dtb, value_start)?;
+                    }
+                    "reg" => node.reg = Some(raw.to_vec()),
+                    "device_type" => {
+                        node.is_memory = raw.strip_suffix(b"\0").unwrap_or(raw) == b"memory";
+                    }
+                    "compatible" if node.depth == 0 => {
+                        for item in raw.split(|b| *b == 0) {
+                            let item = String::from_utf8_lossy(item).trim().to_string();
+                            if !item.is_empty() && !facts.compatible.contains(&item) {
+                                facts.compatible.push(item);
+                            }
+                        }
+                    }
+                    "bootargs" if node.depth == 1 && node.name == "chosen" => {
+                        let value = raw.strip_suffix(b"\0").unwrap_or(raw);
+                        let text = String::from_utf8_lossy(value).trim().to_string();
+                        if !text.is_empty() {
+                            facts.bootargs = vec![text];
+                        }
+                    }
+                    _ => {}
+                }
+                pos = align4(value_end);
+            }
+            FDT_NOP => pos += 4,
+            FDT_END => {
+                terminated = true;
+                break;
+            }
+            other => {
+                return Err(ExtractError::new(format!(
+                    "unknown FDT token 0x{other:08x} at offset {pos}"
+                )));
+            }
+        }
+    }
+    if !terminated {
+        return Err(ExtractError::new("truncated FDT: no end token"));
+    }
+    if let Some((base, size)) = regions.into_iter().min_by_key(|(base, _)| *base) {
+        facts.memory_base = Some(base);
+        facts.memory_size = Some(size);
+    }
+    Ok(facts)
+}
+
+/// Facts across a DTBO table or a plain FDT. Entries without `/memory`
+/// (overlays) still contribute `compatible`/`bootargs`; a unique memory base
+/// across the entries becomes `memory_base`. Conflicting bases are refused.
+pub fn facts_from_blob(blob: &[u8]) -> Result<DtbFacts> {
+    let entries = dtb_entries(blob)?;
+    let mut out = DtbFacts::default();
+    let mut bases: Vec<(u64, u64)> = Vec::new();
+    let mut errors: Vec<String> = Vec::new();
+    for entry in &entries {
+        match dtb_facts(entry.data) {
+            Ok(facts) => {
+                for item in facts.compatible {
+                    if !out.compatible.contains(&item) {
+                        out.compatible.push(item);
+                    }
+                }
+                for item in facts.bootargs {
+                    if !out.bootargs.contains(&item) {
+                        out.bootargs.push(item);
+                    }
+                }
+                if let Some(base) = facts.memory_base {
+                    bases.push((base, facts.memory_size.unwrap_or(0)));
+                }
+            }
+            Err(err) => errors.push(match entry.index {
+                Some(index) => format!("DTB entry {index}: {err}"),
+                None => err.to_string(),
+            }),
+        }
+    }
+    bases.sort_by_key(|(base, _)| *base);
+    bases.dedup_by_key(|(base, _)| *base);
+    match bases.as_slice() {
+        [] => {
+            if errors.is_empty() {
+                Ok(out)
+            } else {
+                Err(ExtractError::new(errors.join("; ")))
+            }
+        }
+        [(base, size)] => {
+            out.memory_base = Some(*base);
+            out.memory_size = (*size != 0).then_some(*size);
+            Ok(out)
+        }
+        _ => Err(ExtractError::new(format!(
+            "conflicting /memory bases in the DTBO entries: {:x?}",
+            bases.iter().map(|(base, _)| *base).collect::<Vec<_>>()
+        ))),
+    }
+}
+
+pub fn facts_from_path(path: &Path) -> Result<DtbFacts> {
+    let size = fs::metadata(path)?.len();
+    if size > MAX_DTB_SECTION {
+        return Err(ExtractError::new(format!(
+            "{} is {size} bytes, larger than any plausible DTBO image \
+             (limit {MAX_DTB_SECTION})",
+            path.display()
+        )));
+    }
+    let data = fs::read(path)?;
+    facts_from_blob(&data)
+}
+
 /// Splits a DTBO image (or a vendor_boot dtb section) into its DTBs.
 pub fn dtb_entries(blob: &[u8]) -> Result<Vec<DtbEntry<'_>>> {
     match rd_be_u32(blob, 0)? {
@@ -480,6 +701,14 @@ impl FdtHeader {
 
 /// Converts one `reg` entry list into the base of every non-empty region.
 fn reg_bases(reg: &[u8], address_cells: u32, size_cells: u32) -> Result<Vec<u64>> {
+    Ok(reg_regions(reg, address_cells, size_cells)?
+        .into_iter()
+        .map(|(base, _)| base)
+        .collect())
+}
+
+/// Converts one `reg` entry list into `(base, size)` for every non-empty region.
+fn reg_regions(reg: &[u8], address_cells: u32, size_cells: u32) -> Result<Vec<(u64, u64)>> {
     if !(1..=2).contains(&address_cells) || !(1..=2).contains(&size_cells) {
         return Err(ExtractError::new(format!(
             "unsupported /memory cells (#address-cells={address_cells}, \
@@ -494,15 +723,15 @@ fn reg_bases(reg: &[u8], address_cells: u32, size_cells: u32) -> Result<Vec<u64>
         )));
     }
     let address_bytes = address_cells as usize * 4;
-    let mut bases = Vec::new();
+    let mut regions = Vec::new();
     for entry in reg.chunks_exact(cells * 4) {
         let base = read_cells(&entry[..address_bytes]);
         let size = read_cells(&entry[address_bytes..]);
         if size != 0 {
-            bases.push(base);
+            regions.push((base, size));
         }
     }
-    Ok(bases)
+    Ok(regions)
 }
 
 fn read_cells(cells: &[u8]) -> u64 {
@@ -539,6 +768,33 @@ pub(crate) mod testutil {
         }
         builder.prop("reg", &reg);
         builder.end();
+        builder.end();
+        builder.finish()
+    }
+
+    /// Builds an FDT whose root carries a `compatible` string list.
+    pub(crate) fn build_fdt_with_compatible(compatible: &[&str], regions: &[(u64, u64)]) -> Vec<u8> {
+        let mut builder = FdtBuilder::default();
+        builder.begin("");
+        let mut compat = Vec::new();
+        for item in compatible {
+            compat.extend_from_slice(item.as_bytes());
+            compat.push(0);
+        }
+        builder.prop("compatible", &compat);
+        builder.prop_cells("#address-cells", &[2]);
+        builder.prop_cells("#size-cells", &[2]);
+        if !regions.is_empty() {
+            builder.begin("memory");
+            builder.prop("device_type", b"memory\0");
+            let mut reg = Vec::new();
+            for (base, size) in regions {
+                reg.extend_from_slice(&base.to_be_bytes());
+                reg.extend_from_slice(&size.to_be_bytes());
+            }
+            builder.prop("reg", &reg);
+            builder.end();
+        }
         builder.end();
         builder.finish()
     }
@@ -778,5 +1034,44 @@ mod tests {
             err.contains("outside") || err.contains("total_size"),
             "{err}"
         );
+    }
+
+    #[test]
+    fn facts_carry_compatible_memory_and_bootargs() {
+        use super::testutil::build_fdt_with_compatible;
+        let dtb = build_fdt_with_compatible(
+            &["samsung,armv8", "samsung,s5e8845"],
+            &[(0x8000_0000, 0x8000_0000)],
+        );
+        let facts = dtb_facts(&dtb).unwrap();
+        assert_eq!(
+            facts.compatible,
+            vec!["samsung,armv8", "samsung,s5e8845"]
+        );
+        assert_eq!(facts.memory_base, Some(0x8000_0000));
+        assert_eq!(facts.memory_size, Some(0x8000_0000));
+        assert!(facts.bootargs.is_empty());
+    }
+
+    #[test]
+    fn facts_overlay_without_memory_still_reports_compatible() {
+        use super::testutil::build_fdt_with_compatible;
+        let overlay = build_fdt_with_compatible(&["SAMSUNG,A55X_EUR_OPEN", "SAMSUNG,S5E8845"], &[]);
+        let base = build_fdt_with_compatible(&["samsung,armv8", "samsung,s5e8845"], &[(0x8000_0000, 0x8000_0000)]);
+        let blob = build_dtbo(&[overlay, base]);
+        let facts = facts_from_blob(&blob).unwrap();
+        assert!(facts.compatible.contains(&"SAMSUNG,S5E8845".to_string()));
+        assert!(facts.compatible.contains(&"samsung,s5e8845".to_string()));
+        assert_eq!(facts.memory_base, Some(0x8000_0000));
+    }
+
+    #[test]
+    fn facts_without_memory_are_valid_but_memory_base_still_refuses() {
+        use super::testutil::build_fdt_with_compatible;
+        let overlay = build_fdt_with_compatible(&["SAMSUNG,S5E8845"], &[]);
+        let facts = facts_from_blob(&overlay).unwrap();
+        assert_eq!(facts.compatible, vec!["SAMSUNG,S5E8845"]);
+        assert_eq!(facts.memory_base, None);
+        assert!(memory_base(&overlay).unwrap_err().to_string().contains("/memory"));
     }
 }

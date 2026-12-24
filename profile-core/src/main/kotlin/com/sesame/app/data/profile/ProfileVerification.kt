@@ -35,7 +35,7 @@ data class VerifyResult(
 object ProfileVerification {
     const val BinaryProperty = "ghostlock.extract.bin"
     const val BinaryEnv = "GHOSTLOCK_EXTRACT_BIN"
-    private val SocFamilies = setOf("qcom", "mtk", "google", "xring", "unknown")
+    private val SocFamilies = setOf("qcom", "mtk", "google", "xring", "exynos", "unknown")
 
     @Volatile
     private var configuredBinary: String? = null

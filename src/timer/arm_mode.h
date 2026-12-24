@@ -223,6 +223,91 @@ static inline unsigned timer_order_violations(int arm_mode, int d_phase,
     return v;
 }
 
+/* ---- the timing verifier (docs/analysis/timer-timing-verifier-plan.md) ----
+ *
+ * Two fail-closed classes at the killable zombie point:
+ * - hold_short: t_kill && t_h2_end && t_kill >= t_h2_end.  The second hold
+ *   returned before the killer's group SIGKILL; the exec thread's
+ *   mmap_read_lock_killable() takes the free lock with the lockless trylock,
+ *   the read is granted and the successful exec removes the timers.  This is
+ *   the only class the exit-file lever can address (retune from hold/lever).
+ * - hold_unreturned: t_kill && !t_h2_end.  The target is already a zombie
+ *   while the second hold has not returned, so the hold was not granted over
+ *   the target's exit (the later reap-time h2e must not be used to accept
+ *   it).  Fail closed; there is no measured hold to retune from.
+ * Arm-side and no-kill cases stay with the existing plant_outcome /
+ * kill_reason / timer_order_violations().  All times are CLOCK_MONOTONIC ns;
+ * 0 = not recorded. */
+struct timer_timing
+{
+    int hold_short;                  /* 1 iff t_kill && t_h2_end && t_kill >= t_h2_end */
+    int hold_unreturned;             /* 1 iff t_kill && !t_h2_end at zombie */
+    unsigned long long hold_ns;      /* h2e - h1 when both present */
+    unsigned long long lever_ns;     /* kill - h1 when both present (includes dispatch) */
+    long long margin_ns;             /* h2e - kill; negative = hold-short */
+    unsigned long long dispatch_ns;  /* kill - gone when both present (diagnostic) */
+    unsigned mv;                     /* timer_order_violations() bits (diagnostic) */
+};
+
+/* The exit-file retune (docs/analysis/timer-timing-verifier-plan.md §3.4):
+ * target lever <= alpha * (hold - B), alpha = 1/2, down only, floor 512,
+ * never above the current count. */
+#define TIMER_LEVER_ALPHA_NUM 1u
+#define TIMER_LEVER_ALPHA_DEN 2u
+#define TIMER_EXIT_FILES_FLOOR 512u
+#define TIMER_RETUNE_MAX 3
+
+static inline struct timer_timing timer_timing_eval(int arm_mode, int d_phase,
+                                                     unsigned long long d,
+                                                     unsigned long long h1,
+                                                     unsigned long long h2a,
+                                                     unsigned long long h2q,
+                                                     unsigned long long cf,
+                                                     unsigned long long gone,
+                                                     unsigned long long h2e,
+                                                     unsigned long long kill,
+                                                     unsigned long long b)
+{
+    struct timer_timing t;
+
+    t.hold_short = (kill && h2e && kill >= h2e) ? 1 : 0;
+    t.hold_unreturned = (kill && !h2e) ? 1 : 0;
+    t.hold_ns = (h2e && h1 && h2e > h1) ? h2e - h1 : 0;
+    t.lever_ns = (kill && h1 && kill > h1) ? kill - h1 : 0;
+    t.margin_ns = (h2e && kill) ? (long long)h2e - (long long)kill : 0;
+    t.dispatch_ns = (kill && gone && kill > gone) ? kill - gone : 0;
+    t.mv = timer_order_violations(arm_mode, d_phase, d, h1, h2a, h2q, cf,
+                                  gone, h2e, b);
+    return t;
+}
+
+/* The retuned descriptor count for the next plant, from a measured
+ * hold-short plant: floor(cur * (alpha * (hold - B)) / lever), clamped to
+ * [TIMER_EXIT_FILES_FLOOR, cur].  cur is returned unchanged when there is
+ * nothing to measure, when the lever is already at/under the target, or
+ * when cur is at the floor. */
+static inline int timer_lever_retune(int cur, unsigned long long hold_ns,
+                                     unsigned long long lever_ns,
+                                     unsigned long long b_ns)
+{
+    unsigned long long target;
+    unsigned long long n;
+
+    if (cur <= (int)TIMER_EXIT_FILES_FLOOR)
+        return cur;
+    if (!hold_ns || !lever_ns || hold_ns <= b_ns)
+        return cur;
+    target = (hold_ns - b_ns) * TIMER_LEVER_ALPHA_NUM / TIMER_LEVER_ALPHA_DEN;
+    if (!target || lever_ns <= target)
+        return cur;
+    n = (unsigned long long)cur * target / lever_ns;
+    if (n < TIMER_EXIT_FILES_FLOOR)
+        n = TIMER_EXIT_FILES_FLOOR;
+    if (n >= (unsigned long long)cur)
+        return cur;
+    return (int)n;
+}
+
 /* The next arm for a retry, from the plant's explicit verdict:
  *
  *   d -> h1   the d arm failed and the plant did not observe a pre-exchange

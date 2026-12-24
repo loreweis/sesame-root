@@ -28,6 +28,38 @@ enum class PreflightFailure {
      * offers the grant when the permission exists.
      */
     APP_LIST_RESTRICTED,
+
+    /**
+     * The profile carries `ghostlock.umh.slide_leak` (the KDP runtime-slide
+     * leak), which needs the shell domain's tracefs; the run was started in
+     * direct mode or without Shizuku READY.
+     */
+    SHIZUKU_REQUIRED,
+
+    /**
+     * The shell-uid Shizuku UserService is reachable but the target ROM denies
+     * the tracefs reads/writes the runtime-slide leak needs.
+     */
+    TRACEFS_DENIED,
+}
+
+/**
+ * The run-start decision for a profile that carries the KDP runtime-slide
+ * leak (`ghostlock.umh.slide_leak`): the leak reads tracefs from the shell
+ * domain, so it needs Shizuku READY and a clean tracefs probe. Profiles
+ * without the leak keep their existing direct/Shizuku selection.
+ */
+fun slideLeakPreflightFailure(
+    needsSlideLeak: Boolean,
+    useShizuku: Boolean,
+    shizukuStatus: ShizukuStatus,
+    tracefsProbe: String?,
+): PreflightFailure? = when {
+    !needsSlideLeak -> null
+    !useShizuku || shizukuStatus != ShizukuStatus.READY ->
+        PreflightFailure.SHIZUKU_REQUIRED
+    tracefsProbe != "ok" -> PreflightFailure.TRACEFS_DENIED
+    else -> null
 }
 
 /**

@@ -287,7 +287,7 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
     for (name, value) in &carrier.file_operations {
         carrier_entries.push((format!("fops_{name}"), Node::Int(*value as i64)));
     }
-    Node::Obj(vec![
+    let mut entries = vec![
         ("text_base_delta".to_string(), Node::Int(umh.text_base_delta)),
         ("exec_work".to_string(), number(umh.exec_work)),
         ("work_func".to_string(), Node::Int(umh.work_func as i64)),
@@ -303,7 +303,20 @@ fn umh_node(umh: &crate::umh::UhmFacts) -> Node {
                 ("value".to_string(), number(umh.delivery.value)),
             ]),
         ),
-    ])
+    ];
+    /* The KDP runtime-slide leak recipe (docs/analysis/phys-slide-oracle-plan.md).
+     * Absent on the non-KDP `--umh` lab shape, where the document stays
+     * byte-identical. */
+    if let Some(leak) = &umh.slide_leak {
+        entries.push((
+            "slide_leak".to_string(),
+            Node::Obj(vec![
+                ("kind".to_string(), Node::Str(leak.kind.name().to_string())),
+                ("offset".to_string(), number(leak.offset)),
+            ]),
+        ));
+    }
+    Node::Obj(entries)
 }
 
 fn kernel(input: &DocumentInput<'_>) -> Node {

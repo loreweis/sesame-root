@@ -284,8 +284,10 @@ namespace ghostlock::json_profile {
             "text_base_delta", "exec_work",        "work_func",
             "subprocess_info", "completion",       "slide",
             "host",            "carrier",          "delivery",
+            "slide_leak",
         };
         const char *const kUmhDeliveryKeys[] = {"entry_data", "value"};
+        const char *const kUmhSlideLeakKeys[] = {"kind", "offset"};
         const char *const kUmhSubKeys[] = {
             "work", "complete", "path", "argv", "envp", "wait", "init",
             "cleanup", "data",
@@ -1275,6 +1277,40 @@ namespace ghostlock::json_profile {
                     !opt_u64(delivery, "value", "ghostlock.umh.delivery", f.value, c)) {
                     return false;
                 }
+            }
+
+            /* The runtime-slide leak recipe (docs/analysis/phys-slide-oracle-plan.md):
+             * both members are set or the block is absent; kind is a known
+             * enum and offset a nonzero 4-byte-aligned image offset. */
+            const gl_json_value *leak = member(umh, "slide_leak");
+            if (!null_or_absent(leak)) {
+                if (!want_object(leak, "ghostlock.umh.slide_leak", c)) return false;
+                if (!keys_of(leak, kUmhSlideLeakKeys, "ghostlock.umh.slide_leak", c)) {
+                    return false;
+                }
+                const gl_json_value *kind = member(leak, "kind");
+                if (kind == nullptr || kind->type != GL_JSON_STRING) {
+                    return fail(c, "profile: ghostlock.umh.slide_leak.kind is not a word");
+                }
+                profile::UmhLeakKind parsed_kind;
+                if (strcmp(kind->string, "kmem_timer_create") == 0) {
+                    parsed_kind = profile::UmhLeakKind::KmemTimerCreate;
+                } else {
+                    return fail(c,
+                                "profile: ghostlock.umh.slide_leak.kind has an "
+                                "unknown value '%s'",
+                                kind->string);
+                }
+                std::optional<uint64_t> offset;
+                if (!opt_u64(leak, "offset", "ghostlock.umh.slide_leak", offset, c)) {
+                    return false;
+                }
+                if (!offset.has_value() || *offset == 0 || (*offset & 3) != 0) {
+                    return fail(c,
+                                "profile: ghostlock.umh.slide_leak.offset must be "
+                                "a nonzero 4-byte-aligned image offset");
+                }
+                u.slide_leak = profile::UmhSlideLeak{parsed_kind, *offset};
             }
             return true;
         }

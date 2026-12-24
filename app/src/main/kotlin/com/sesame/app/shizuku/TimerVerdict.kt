@@ -1,15 +1,18 @@
 package com.sesame.app.shizuku
 
 /**
- * The timer tool's (CVE-2026-98260) terminal log markers. The tool parks on a
- * hit and on several failures, so its exit is not the outcome: a hit prints
- * the hold line and then parks, and a parked failure prints the park line and
- * then parks. Both processes must be left alive (the hit holds the fake cred
- * page, the failure holds the failed plants' zombies) until the reboot.
+ * The timer tool's (CVE-2026-98260) terminal outcomes. The tool parks on a
+ * hit and on several failures, so its exit is not the outcome; the terminal
+ * point reports one structured record on the verdict pipe. Both parked
+ * processes must be left alive (the hit holds the fake cred page, the failure
+ * holds the failed plants' zombies) until the reboot.
  *
  * See docs/analysis/timer-w3-app-delivery-plan.md §3.2.
  */
 internal object TimerVerdict {
+    /** The one-line record the tool writes on the verdict pipe. */
+    const val RecordMagic = "GLKVERDICT"
+    const val RecordVersion = 1
     /** A hit: the fake cred page is held by the parked process. */
     const val Success = 0
 
@@ -27,6 +30,13 @@ internal object TimerVerdict {
     const val NotStarted = -2
 
     /**
+     * A hold-short timing miss that could not be resolved: the tool's
+     * `[!] timing:` line (auto retune exhausted, or the fixed manual lever
+     * kept missing). The boot is dirty like any parked failure.
+     */
+    const val TimingMiss = 5
+
+    /**
      * The timer route's own "root was delivered" evidence for the run status.
      * The parked-hit line is printed by a parked tool, but a failed child also
      * parks — its own "child did not reach euid 0" (or a missing child report)
@@ -40,10 +50,21 @@ internal object TimerVerdict {
         return marker && !childFailed
     }
 
-    fun of(line: String): Int? = when {
-        line.contains("[+] done; fake cred page held") -> Success
-        line.contains("[!] ") && line.contains("parking without reap") -> ParkedFailure
-        line.contains("[-] layout:") -> LayoutLost
-        else -> null
+    /** Parses one verdict-pipe record; null for anything unrecognized. */
+    fun parseRecord(record: String): Int? {
+        val parts = record.trim().split(' ')
+        if (parts.size != 3 ||
+            parts[0] != RecordMagic ||
+            parts[1] != RecordVersion.toString()
+        ) {
+            return null
+        }
+        return when (parts[2].toIntOrNull()) {
+            Success -> Success
+            ParkedFailure -> ParkedFailure
+            LayoutLost -> LayoutLost
+            TimingMiss -> TimingMiss
+            else -> null
+        }
     }
 }
